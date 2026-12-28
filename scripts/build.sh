@@ -6,6 +6,7 @@ BIN_DIR="$ROOT/bin"
 mkdir -p "$BIN_DIR" "$HOME/.local/bin"
 
 cd "$ROOT"
+blood pkg fetch
 blood check
 blood lint
 blood test

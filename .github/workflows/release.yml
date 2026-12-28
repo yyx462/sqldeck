@@ -46,6 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood lint
           blood test

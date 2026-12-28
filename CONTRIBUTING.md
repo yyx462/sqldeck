@@ -10,6 +10,7 @@ Thanks for your interest in contributing to **sqldeck**!
 ## Development Workflow
 
 ```sh
+blood pkg fetch                  # fetch and verify locked dependencies once
 blood check                      # type & effect check
 blood lint                       # static lint (must be 0 findings)
 blood test                       # unit + headless tui.TestApp suite
