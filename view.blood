@@ -4,6 +4,12 @@ priv fn pane_border_color(th: tui.Theme, focused: bool) -> tui.Color {
     if focused { th.border_focus } else { th.border }
 }
 
+/// Computes a responsive modal dimension capped by the live terminal size.
+priv fn modal_dim(avail: u16, preferred: u16, margin: u16) -> u16 {
+    let max_fit = if avail > margin + 20u16 { avail - margin } else if avail > 20u16 { avail - 2u16 } else { avail }
+    if preferred < max_fit { preferred } else { max_fit }
+}
+
 /// Mouse-clickable pill with hover highlight that never steals keyboard focus.
 priv fn pill(
     mut v: tui.View<AppMsg>,
@@ -341,10 +347,18 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
             let empty_msg = if s.schema_filter.is_empty() { "(no tables)" } else { "(no match)" }
             v.text(empty_msg, foreground: th.faint.foreground, dim: true)
         } else {
+            let n = vis_tables.len()
+            let win_size: u64 = 120
+            let start = if s.selected_table >= win_size / 2 && n > win_size {
+                let s0 = s.selected_table - (win_size / 2)
+                if s0 + win_size > n { n - win_size } else { s0 }
+            } else {
+                0
+            }
+            let end = if start + win_size < n { start + win_size } else { n }
             v.scroll("schema-scroll", width: .Fill, height: .Fill, offset_y: s.schema_scroll) { mut v =>
-                let n = vis_tables.len()
-                let show_n = if n > 100 { 100 } else { n }
-                for i in 0..show_n {
+                let i = start
+                while i < end {
                     let t = vis_tables[i]
                     let sel = i == s.selected_table
                     let fg = if sel { th.accent.foreground } else { th.text.foreground }
@@ -359,7 +373,24 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
                         v.text("${t.name} (${t.total_rows})", width: .Fill, foreground: fg, bold: sel)
                     }
                     v.on_click(.SelectTableByName { database: t.database.clone(), name: t.name.clone() })
+                    i += 1
                 }
+            }
+            // Full untruncated name + quick Copy/Card for the selected table (never clipped!).
+            let sel_idx = if s.selected_table < n { s.selected_table } else { 0 }
+            let sel_tbl = vis_tables[sel_idx]
+            v.divider()
+            v.text(
+                "${sel_tbl.name} (${sel_tbl.total_rows}r)",
+                width: .Fill,
+                foreground: th.accent.foreground,
+                wrap: true,
+            )
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                v.text("${sel_idx + 1}/${n}", foreground: th.faint.foreground, dim: true)
+                v.spacer(.Fill, .fixed(1))
+                pill(mut v, "btn-tbl-card", "Card[i]", .OpenTableCard, th.accent.foreground, th.raised, false)
+                pill(mut v, "btn-tbl-copy", "Copy", .CopyTableName, th.quiet.foreground, th.raised, false)
             }
         }
     }
@@ -410,16 +441,18 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
                 th.title.foreground
             }
             v.text(title, foreground: title_fg, bold: true)
-            key_tag(mut v, "e")
+            if ed_w >= 46u16 {
+                key_tag(mut v, "e")
+            }
             v.text("${crow + 1}:${ccol + 1}", foreground: th.faint.foreground, dim: true)
             v.spacer(.Fill, .fixed(1))
             if s.query_running {
-                pill(mut v, "btn-cancel", "Stop ^C", .CancelRunningQuery, th.danger.foreground, th.raised, true)
+                pill(mut v, "btn-cancel", "Stop", .CancelRunningQuery, th.danger.foreground, th.raised, true)
             } else {
-                pill(mut v, "btn-run", "Run[qr]", .RunQuery, th.ok.foreground, th.raised, true)
+                pill(mut v, "btn-run", "Run", .RunQuery, th.ok.foreground, th.raised, true)
             }
-            pill(mut v, "btn-explain", "Exp[qe]", .ExplainEditorSql, th.quiet.foreground, th.raised, false)
-            pill(mut v, "btn-clear-sql", "Clr[qc]", .ClearEditor, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-explain", "Exp", .ExplainEditorSql, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-copy-sql", "Copy", .CopySql, th.quiet.foreground, th.raised, false)
         }
         v.on_click(.FocusPane { pane: .Editor, insert: false })
         // Multi-tab strip
@@ -438,8 +471,10 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
                     act,
                 )
             }
-            pill(mut v, "tab-add", "+[bn]", .NewTab, th.faint.foreground, th.sunken, false)
-            pill(mut v, "tab-del", "-[bx]", .CloseTab, th.faint.foreground, th.sunken, false)
+            pill(mut v, "tab-add", "+", .NewTab, th.faint.foreground, th.sunken, false)
+            if nt > 1 || ed_w >= 46u16 {
+                pill(mut v, "tab-del", "-", .CloseTab, th.faint.foreground, th.sunken, false)
+            }
             v.spacer(.Fill, .fixed(1))
             if !s.ac_candidates.is_empty() {
                 let idx = if s.ac_selected < s.ac_candidates.len() { s.ac_selected } else { 0 }
@@ -449,9 +484,12 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
                     bold: true,
                 )
             } else {
-                let wrap_lbl = if s.editor_wrap { "Wrap[ql]" } else { "NoWrap[ql]" }
+                pill(mut v, "btn-paste-sql", "Paste", .PasteClipboard { target: .Editor }, th.quiet.foreground, th.sunken, false)
+                let wrap_lbl = if s.editor_wrap { "Wrap" } else { "NoWrap" }
                 let wrap_fg = if s.editor_wrap { th.accent.foreground } else { th.warn.foreground }
                 pill(mut v, "btn-wrap", wrap_lbl, .ToggleEditorWrap, wrap_fg, th.sunken, false)
+                pill(mut v, "btn-full-sql", "Full", .InspectEditor, th.accent.foreground, th.sunken, false)
+                pill(mut v, "btn-clear-sql", "Clr", .ClearEditor, th.quiet.foreground, th.sunken, false)
             }
         }
         v.divider()
@@ -538,9 +576,10 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                 v.text(count_str, foreground: th.quiet.foreground)
             }
             v.spacer(.Fill, .fixed(1))
-            pill(mut v, "btn-copy-cell", "Cell[y]", .CopyCell, th.quiet.foreground, th.raised, false)
-            pill(mut v, "btn-copy-row", "Row[yy]", .CopyRow, th.quiet.foreground, th.raised, false)
-            pill(mut v, "btn-export-csv", "CSV[yf]", .ExportCsvAction, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-expand-cell", "Full", .OpenCellPreview, th.accent.foreground, th.raised, false)
+            pill(mut v, "btn-copy-cell", "Copy", .CopyCell, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-copy-row", "Row", .CopyRow, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-export-csv", "CSV", .ExportCsvAction, th.quiet.foreground, th.raised, false)
         }
         v.on_click(.FocusPane { pane: .Results, insert: false })
         if s.visual_selection_stats() is .Some(stats) {
@@ -568,7 +607,15 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
         }
         v.divider()
         if !s.last_error.is_empty() {
-            v.text(s.last_error, width: .Fill, foreground: th.danger.foreground, wrap: true)
+            v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.sunken) { mut v =>
+                v.text("SQL Error (${s.last_error.len()} chars)", foreground: th.danger.foreground, bold: true)
+                v.spacer(.Fill, .fixed(1))
+                pill(mut v, "btn-err-full", "Full", .InspectError, th.accent.foreground, th.raised, true)
+                pill(mut v, "btn-err-copy", "Copy Err", .CopyError, th.danger.foreground, th.raised, false)
+            }
+            v.scroll("res-err-scroll", width: .Fill, height: .Fill, offset_y: 0u32) { mut v =>
+                v.text(s.last_error, width: .Fill, foreground: th.danger.foreground, wrap: true)
+            }
         } else if s.result is .Some(res) {
             if res.columns.is_empty() {
                 v.text("Query succeeded (0 columns)", foreground: th.ok.foreground)
@@ -693,6 +740,27 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                     }
                     r += 1
                 }
+                // Live anti-truncation footer whenever active cell exceeds its column width or has newlines.
+                if s.format_current_cell() is .Some(cur_raw) {
+                    let cur_col_w: u64 = if s.res_col >= c_start && s.res_col < c_end {
+                        widths[s.res_col - c_start].to_u64()
+                    } else {
+                        24
+                    }
+                    if cur_raw.len() > cur_col_w || cur_raw.contains("\n") {
+                        v.spacer(.Fill, .Fill)
+                        v.divider()
+                        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.sunken) { mut v =>
+                            v.text(
+                                "Cell r${s.res_row + 1}c${s.res_col + 1}: ${cur_raw.len()} chars (clipped)",
+                                width: .Fill,
+                                foreground: th.warn.foreground,
+                            )
+                            pill(mut v, "btn-cell-exp-bar", "Expand[↵]", .OpenCellPreview, th.accent.foreground, th.raised, true)
+                            pill(mut v, "btn-cell-copy-bar", "Copy[y]", .CopyCell, th.ok.foreground, th.raised, false)
+                        }
+                    }
+                }
             }
         } else {
             v.text("Press F5 or Space q r to run the query.", foreground: th.faint.foreground, dim: true)
@@ -720,14 +788,25 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             v.text("AI", foreground: if any_focused { th.accent.foreground } else { th.title.foreground }, bold: true)
             key_tag(mut v, "ao")
             v.spacer(.Fill, .fixed(1))
-            pill(mut v, "btn-apply-sql", "Apply[ap]", .ApplyAiSql, th.ok.foreground, th.raised, true)
-            pill(mut v, "btn-val-ai", "Exp[av]", .ExplainAiSql, th.quiet.foreground, th.raised, false)
-            pill(mut v, "btn-clear-ai", "New[an]", .ClearAi, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-apply-sql", "Apply", .ApplyAiSql, th.ok.foreground, th.raised, true)
+            pill(mut v, "btn-copy-ai", "Copy", .CopyAi, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-full-ai", "Full", .InspectAi, th.accent.foreground, th.raised, false)
+            pill(mut v, "btn-clear-ai", "New", .ClearAi, th.quiet.foreground, th.raised, false)
         }
         v.on_click(.FocusPane { pane: .AiOutput, insert: false })
-        v.text(s.ai_status, width: .Fill, foreground: th.quiet.foreground, dim: true)
+        let st_fg = if !s.ai_error.is_empty() { th.danger.foreground } else { th.quiet.foreground }
+        v.text(s.ai_status, width: .Fill, foreground: st_fg, dim: s.ai_error.is_empty(), wrap: true)
         v.divider()
         v.scroll("ai-scroll", width: .Fill, height: .Fill, offset_y: s.ai_scroll) { mut v =>
+            if !s.ai_error.is_empty() {
+                v.text("AI Error:", foreground: th.danger.foreground, bold: true)
+                v.text(s.ai_error, width: .Fill, foreground: th.danger.foreground, wrap: true)
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    pill(mut v, "btn-ai-err-full", "Expand Full", .InspectAi, th.accent.foreground, th.raised, true)
+                    pill(mut v, "btn-ai-err-copy", "Copy Error", .CopyAi, th.danger.foreground, th.raised, false)
+                }
+                v.divider()
+            }
             if !s.ai_thought.is_empty() {
                 v.text("Thinking:", foreground: th.faint.foreground, dim: true, italic: true)
                 v.text(s.ai_thought, width: .Fill, foreground: th.faint.foreground, dim: true, wrap: true)
@@ -735,9 +814,9 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             }
             if !s.ai_answer.is_empty() {
                 v.text(s.ai_answer, width: .Fill, foreground: th.text.foreground, wrap: true)
-            } else if !s.ai_running {
+            } else if !s.ai_running && s.ai_error.is_empty() {
                 v.text(
-                    "Ask about tables, SQL, or selection (Space a s).\nContext = editor + referenced DDL + remotes + error.\nCtrl+Enter sends via ACP · Space a m model · Space a e effort.",
+                    "Ask about tables, SQL, or selection (Space a s).\nContext = editor + referenced DDL + remotes + error.\nCtrl+Enter sends via ACP · Space a m model · Space a e effort · f full view.",
                     width: .Fill,
                     foreground: th.faint.foreground,
                     dim: true,
@@ -748,7 +827,7 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
         v.on_click(.FocusPane { pane: .AiOutput, insert: false })
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-            let mode_tag = if s.ai_insert { "INSERT" } else { "NORMAL" }
+            let mode_tag = if s.ai_insert { "INS" } else { "NOR" }
             let lbl = if in_focused { "Prompt ${mode_tag}" } else { "Prompt" }
             let pfg = if in_focused && s.ai_insert {
                 th.ok.foreground
@@ -760,6 +839,7 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             v.text(lbl, foreground: pfg, bold: in_focused)
             key_tag(mut v, "aa")
             v.spacer(.Fill, .fixed(1))
+            pill(mut v, "btn-paste-ai", "Paste", .PasteClipboard { target: .AiInput }, th.quiet.foreground, th.raised, false)
             let ask_lbl = if s.ai_running { "..." } else { "Ask ^↵" }
             pill(mut v, "btn-ask-ai", ask_lbl, .AskAi, th.accent.foreground, th.raised, true)
         }
@@ -815,6 +895,7 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
                 v.text("y  Copy/CSV (yc/yr/yt/yf)  ->", foreground: th.text.foreground)
                 v.text("w  Window resize  z  Zoom", foreground: th.text.foreground)
                 v.text("h  SQL History    o  Recent DB", foreground: th.text.foreground)
+                v.text("m  Inspect full status/error", foreground: th.accent.foreground)
                 v.text("c  Conn (1..9/h)  t  Theme", foreground: th.text.foreground)
                 v.text("?  Help           x  Quit", foreground: th.quiet.foreground)
             },
@@ -841,6 +922,7 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
                 v.text("p  Apply AI SQL to editor", foreground: th.text.foreground)
                 v.text("s  Ask AI about selection", foreground: th.text.foreground)
                 v.text("v  EXPLAIN-validate AI SQL", foreground: th.text.foreground)
+                v.text("f  Expand full AI output", foreground: th.accent.foreground)
                 v.text("n  New / clear AI chat", foreground: th.text.foreground)
             },
             .Query => {
@@ -1210,6 +1292,28 @@ priv fn draw_db_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
+priv fn draw_text_inspector_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_text_inspector {
+        return
+    }
+    let th = v.theme()
+    let mw = modal_dim(v.width(), 120u16, 6u16)
+    let mh = modal_dim(v.height(), 34u16, 4u16)
+    let title = "${s.inspector_title} · ${s.inspector_text.len()} chars"
+    tui.kit.modal(mut v, "text-inspector-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
+        v.scroll("text-inspector-scroll", width: .Fill, height: .Fill, offset_y: s.inspector_scroll) { mut v =>
+            v.text(s.inspector_text, width: .Fill, foreground: th.text.foreground, wrap: true)
+        }
+        v.divider()
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k PgUp/PgDn scroll · g top · y copy · Esc close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "insp-copy", "Copy All[y]", .CopyInspector, th.ok.foreground, th.raised, true)
+            pill(mut v, "insp-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+        }
+    }
+}
+
 priv fn draw_cell_preview_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     if !s.show_cell_preview {
         return
@@ -1222,15 +1326,19 @@ priv fn draw_cell_preview_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     } else {
         "col ${s.res_col + 1}"
     }
+    let mw = modal_dim(v.width(), 112u16, 6u16)
+    let mh = modal_dim(v.height(), 32u16, 4u16)
     let title = "Cell Preview · ${col_label} · r${s.res_row + 1}c${s.res_col + 1} · ${hint}"
-    tui.kit.modal(mut v, "cell-preview-modal", title, width: .fixed(76), height: .fixed(24)) { mut v =>
+    tui.kit.modal(mut v, "cell-preview-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
         v.scroll("cell-preview-scroll", width: .Fill, height: .Fill, offset_y: s.cell_preview_scroll) { mut v =>
             v.text(pretty, width: .Fill, foreground: th.text.foreground, wrap: true)
         }
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-            v.text("j/k scroll · h/l prev/next col · y raw · Y pretty · Enter/Esc close", foreground: th.quiet.foreground, dim: true)
+            v.text("j/k scroll · h/l prev/next col", foreground: th.quiet.foreground, dim: true)
             v.spacer(.Fill, .fixed(1))
+            pill(mut v, "preview-copy-raw", "Copy Raw[y]", .CopyCell, th.ok.foreground, th.raised, true)
+            pill(mut v, "preview-copy-pretty", "Copy Pretty[Y]", .CopyCellPretty, th.quiet.foreground, th.raised, false)
             pill(mut v, "preview-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
         }
     }
@@ -1279,7 +1387,9 @@ priv fn draw_table_card_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     } else {
         "Table Card (loading...)"
     }
-    tui.kit.modal(mut v, "table-card-modal", title, width: .fixed(96), height: .fixed(30)) { mut v =>
+    let mw = modal_dim(v.width(), 114u16, 6u16)
+    let mh = modal_dim(v.height(), 32u16, 4u16)
+    tui.kit.modal(mut v, "table-card-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
         if s.table_card_loading {
             v.text("Fetching schema columns, metadata, and 5 sample rows...", foreground: th.quiet.foreground, dim: true)
         } else if s.table_card is .Some(tc) {
@@ -1397,7 +1507,14 @@ priv fn draw_table_card_overlay(s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
         v.divider()
-        v.text("j/k scroll · h/l scroll sample cols (0/$) · d toggle DDL · y copy DDL · Enter load · Esc close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k scroll · h/l sample cols · Enter load", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            let ddl_lbl = if s.table_card_raw_ddl { "Cols[d]" } else { "DDL[d]" }
+            pill(mut v, "tc-toggle-ddl", ddl_lbl, .ToggleTableCardDdl, th.quiet.foreground, th.raised, false)
+            pill(mut v, "tc-copy-ddl", "Copy DDL[y]", .CopyTableCardDdl, th.ok.foreground, th.raised, true)
+            pill(mut v, "tc-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+        }
     }
 }
 
@@ -1406,7 +1523,9 @@ priv fn draw_explain_overlay(s: AppState, mut v: tui.View<AppMsg>) {
         return
     }
     let th = v.theme()
-    tui.kit.modal(mut v, "explain-modal", "ClickHouse EXPLAIN indexes = 1", width: .fixed(80), height: .fixed(24)) { mut v =>
+    let mw = modal_dim(v.width(), 112u16, 6u16)
+    let mh = modal_dim(v.height(), 30u16, 4u16)
+    tui.kit.modal(mut v, "explain-modal", "ClickHouse EXPLAIN indexes = 1", width: .fixed(mw), height: .fixed(mh)) { mut v =>
         if s.explain_loading {
             v.text("Running EXPLAIN indexes = 1...", foreground: th.quiet.foreground, dim: true)
         } else {
@@ -1415,7 +1534,12 @@ priv fn draw_explain_overlay(s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
         v.divider()
-        v.text("j/k scroll · y copy plan · Esc/q close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k scroll · Esc/q close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "exp-copy", "Copy Plan[y]", .CopyExplain, th.ok.foreground, th.raised, true)
+            pill(mut v, "exp-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+        }
     }
 }
 
@@ -1425,12 +1549,14 @@ priv fn draw_history_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     }
     let th = v.theme()
     let vis = s.visible_history()
+    let mw = modal_dim(v.width(), 112u16, 6u16)
+    let mh = modal_dim(v.height(), 30u16, 4u16)
     tui.kit.modal(
         mut v,
         "history-modal",
-        "Query History (${vis.len()}/${s.history.len()}) — Enter load, Esc close",
-        width: .fixed(82),
-        height: .fixed(24),
+        "Query History (${vis.len()}/${s.history.len()}) — Enter load, ^Y copy, Esc close",
+        width: .fixed(mw),
+        height: .fixed(mh),
     ) { mut v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             v.text("/", foreground: th.accent.foreground, bold: true)
@@ -1450,7 +1576,7 @@ priv fn draw_history_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
         if vis.is_empty() {
             v.text("(no matching history)", foreground: th.faint.foreground, dim: true)
         } else {
-            let max_show: u64 = 16
+            let max_show: u64 = 10
             let start = if s.history_selected >= max_show { s.history_selected - max_show + 1 } else { 0 }
             let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
             let i = start
@@ -1475,6 +1601,21 @@ priv fn draw_history_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 }
                 v.on_click(.LoadHistoryItem { idx: i })
                 i += 1
+            }
+            let sel_idx = if s.history_selected < vis.len() { s.history_selected } else { 0 }
+            let sel_h = vis[sel_idx]
+            v.divider()
+            v.text("Full SQL Preview (${sel_h.conn}/${sel_h.db}):", foreground: th.title.foreground, bold: true)
+            v.scroll("hist-preview-scroll", width: .Fill, height: .Fill, offset_y: 0u32) { mut v =>
+                v.text(sel_h.sql, width: .Fill, foreground: th.text.foreground, wrap: true)
+            }
+            v.divider()
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                v.text("j/k select · Enter load · ^Y copy · Esc close", foreground: th.quiet.foreground, dim: true)
+                v.spacer(.Fill, .fixed(1))
+                pill(mut v, "hist-load", "Load[↵]", .LoadHistoryItem { idx: sel_idx }, th.accent.foreground, th.raised, true)
+                pill(mut v, "hist-copy", "Copy[^Y]", .CopyHistoryItem { idx: sel_idx }, th.ok.foreground, th.raised, true)
+                pill(mut v, "hist-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
             }
         }
     }
@@ -1664,14 +1805,31 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
         } else {
             "Conn: ${s.current_conn_name()}/${s.active_db}"
         }
-        let right_status = "Space leader | Tab complete | ^C cancel | Space z zoom | ^Q quit"
-        tui.kit.status_bar(mut v, "status", left_status, right_status)
+        let status_fg = if s.toast_is_err { th.danger.foreground } else { th.text.foreground }
+        let term_w = v.width()
+        let right_hint = if term_w >= 148u16 {
+            "Space leader · Tab complete · ^C cancel · z zoom · ^Q quit"
+        } else if term_w >= 110u16 {
+            "Space · ^C · z zoom · ^Q"
+        } else {
+            "Space · ^Q"
+        }
+        v.row_keyed("status-bar", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
+            v.box_keyed("status-msg-box", width: .Fill, height: .fixed(1), background: th.sunken, hover_background: th.raised) { mut v =>
+                v.text(left_status, width: .Fill, foreground: status_fg, bold: s.toast_is_err)
+            }
+            v.on_click(.InspectToast)
+            pill(mut v, "btn-status-full", "Full[m]", .InspectToast, th.accent.foreground, th.raised, s.toast_is_err)
+            pill(mut v, "btn-status-copy", "Copy", .CopyToast, th.quiet.foreground, th.raised, false)
+            v.text(right_hint, foreground: th.faint.foreground, dim: true)
+        }
         draw_leader_overlay(s, mut v)
         draw_ai_model_picker_overlay(mut s, mut v)
         draw_ai_effort_picker_overlay(s, mut v)
         draw_remotes_picker_overlay(mut s, mut v)
         draw_recent_picker_overlay(mut s, mut v)
         draw_db_picker_overlay(mut s, mut v)
+        draw_text_inspector_overlay(s, mut v)
         draw_cell_preview_overlay(s, mut v)
         draw_array_drill_overlay(s, mut v)
         draw_table_card_overlay(s, mut v)

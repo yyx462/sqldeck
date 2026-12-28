@@ -147,7 +147,18 @@ pub fn hand_over_tunnels(
     let rx = std.bytes.Bytes.with_capacity(64)
     let deadline = std.perf.now_ns() + 2_000_000_000
     while std.perf.now_ns() < deadline {
-        let _ = spawned.read_stdout_within(mut rx, 200_000_000) catch { std.sys.IoError { .. } => break }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            spawned.read_stdout_within(mut rx, 200_000_000)?
+        }
+        match read_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e.kind == .TimedOut || e.is_interrupted() {
+                    continue
+                }
+                break
+            },
+        }
         let s = std.text.from_utf8_slice(rx.view_of()) catch { std.Malformed => "WAIT" }
         if s.contains("READY") {
             break

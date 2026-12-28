@@ -52,6 +52,7 @@ pub enum WorkerReq {
     LeaseExtraTunnels { tunnel_cmd: str, ids: Vec<str> },
     CancelQuery { conn: Connection, query_id: str },
     CopyText { text: str, label: str },
+    ReadClipboard { target: Pane },
     SaveTab { dir: str, idx: u64, sql: str },
     AppendHistory { path: str, entry: HistoryEntry },
     SaveRecentTargets { path: str, items: Vec<RecentTarget> },
@@ -102,12 +103,28 @@ pub enum AppMsg {
     ExplainAiSql,
     ApplyAiSql,
     OpenArrayDrill,
+    OpenCellPreview,
     CopyCell,
+    CopyCellPretty,
     CopyRow,
     CopyTsv,
     ExportCsvAction,
     CopyAi,
     CopySql,
+    CopyError,
+    CopyToast,
+    CopyTableName,
+    CopyExplain,
+    CopyTableCardDdl,
+    ToggleTableCardDdl,
+    CopyHistoryItem { idx: u64 },
+    CopyInspector,
+    InspectAi,
+    InspectError,
+    InspectToast,
+    InspectEditor,
+    PasteClipboard { target: Pane },
+    ClipboardPasted { target: Pane, text: Option<str>, err: Option<str> },
     ClearAi,
     ToggleHelp,
     CloseOverlay,
@@ -221,6 +238,7 @@ pub struct AppState {
     pub ai_input_scroll_y: u32,
     pub ai_answer: str,
     pub ai_thought: str,
+    pub ai_error: str,
     pub ai_status: str,
     pub ai_running: bool,
     pub acp_command: str,
@@ -252,6 +270,10 @@ pub struct AppState {
     pub editor_height: u16,
     pub leader: LeaderMenu,
     pub show_help: bool,
+    pub show_text_inspector: bool,
+    pub inspector_title: str,
+    pub inspector_text: str,
+    pub inspector_scroll: u32,
     pub theme_override: Option<ui.tokens.Theme>,
     pub toast_msg: str,
     pub toast_is_err: bool,
@@ -511,6 +533,7 @@ pub fn AppState.new_with_storage(
         ai_input_scroll_y: 0u32,
         ai_answer: "",
         ai_thought: "",
+        ai_error: "",
         ai_status: "Ready (${app_cfg.acp_command})",
         ai_running: false,
         acp_command: app_cfg.acp_command,
@@ -541,6 +564,10 @@ pub fn AppState.new_with_storage(
         editor_height: 11u16,
         leader: .Off,
         show_help: false,
+        show_text_inspector: false,
+        inspector_title: "",
+        inspector_text: "",
+        inspector_scroll: 0,
         theme_override: .None,
         toast_msg: startup_warn,
         toast_is_err: has_warn,
@@ -608,6 +635,21 @@ pub fn AppState.visible_remotes(s: AppState) -> Vec<RemoteTarget> {
 pub fn AppState.ai_effort_label(s: AppState) -> str {
     let e = s.ai_effort.trim()
     if e.is_empty() { "default" } else { e }
+}
+
+/// Joins all non-empty AI sections (status error, thinking, answer) for full-screen inspection or copy.
+pub fn AppState.format_ai_full_text(s: AppState) -> str {
+    let parts: Vec<str> = []
+    if !s.ai_error.trim().is_empty() {
+        parts.push("ERROR:\n${s.ai_error.trim()}")
+    }
+    if !s.ai_thought.trim().is_empty() {
+        parts.push("THINKING:\n${s.ai_thought.trim()}")
+    }
+    if !s.ai_answer.trim().is_empty() {
+        parts.push(s.ai_answer.trim())
+    }
+    std.text.join(parts, "\n\n---\n\n")
 }
 
 pub fn AppState.ai_model_badge(s: AppState) -> str {
@@ -1060,6 +1102,7 @@ priv fn queue_ask_ai_with_question(mut s: AppState, question: str) {
     s.ai_running = true
     s.ai_answer = ""
     s.ai_thought = ""
+    s.ai_error = ""
     s.ai_scroll = 0
     s.ai_status = "Starting ACP (${s.ai_model_badge()} · ${s.ai_effort_label()})..."
     s.show_ai = true
@@ -1086,6 +1129,7 @@ priv fn clear_vim_pending(mut s: AppState) {
 
 priv fn close_all_modals(mut s: AppState) {
     s.show_help = false
+    s.show_text_inspector = false
     s.show_db_picker = false
     s.show_recent_picker = false
     s.show_remotes_picker = false
@@ -1631,9 +1675,28 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             s.array_selected = 0
             .Redraw
         },
+        .OpenCellPreview => {
+            if s.format_current_cell().is_some() {
+                close_all_modals(mut s)
+                s.show_cell_preview = true
+                s.cell_preview_scroll = 0
+            } else {
+                set_toast(mut s, "No active result cell to expand", true)
+            }
+            .Redraw
+        },
         .CopyCell => {
             if s.format_current_cell() is .Some(txt) {
                 s.pending_reqs.push(.CopyText { text: txt, label: "cell" })
+            } else {
+                set_toast(mut s, "No result cell to copy", true)
+            }
+            .Redraw
+        },
+        .CopyCellPretty => {
+            if s.format_current_cell() is .Some(raw) {
+                let (pretty, _) = format_cell_preview(raw)
+                s.pending_reqs.push(.CopyText { text: pretty, label: "pretty cell" })
             } else {
                 set_toast(mut s, "No result cell to copy", true)
             }
@@ -1671,10 +1734,11 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             .Redraw
         },
         .CopyAi => {
-            if !s.ai_answer.trim().is_empty() {
-                s.pending_reqs.push(.CopyText { text: s.ai_answer.clone(), label: "AI answer" })
+            let full = s.format_ai_full_text()
+            if !full.is_empty() {
+                s.pending_reqs.push(.CopyText { text: full, label: "AI output" })
             } else {
-                set_toast(mut s, "No AI answer to copy", true)
+                set_toast(mut s, "No AI output to copy", true)
             }
             .Redraw
         },
@@ -1687,9 +1751,151 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             }
             .Redraw
         },
+        .CopyError => {
+            if !s.last_error.trim().is_empty() {
+                s.pending_reqs.push(.CopyText { text: s.last_error.clone(), label: "SQL error" })
+            } else {
+                set_toast(mut s, "No SQL error to copy", true)
+            }
+            .Redraw
+        },
+        .CopyToast => {
+            let txt = if !s.toast_msg.trim().is_empty() {
+                s.toast_msg.clone()
+            } else if !s.last_error.trim().is_empty() {
+                s.last_error.clone()
+            } else if !s.ai_error.trim().is_empty() {
+                s.ai_error.clone()
+            } else {
+                "Conn: ${s.current_conn_name()}/${s.active_db}"
+            }
+            s.pending_reqs.push(.CopyText { text: txt, label: "message" })
+            .Redraw
+        },
+        .CopyTableName => {
+            let vis = s.visible_tables()
+            if !vis.is_empty() {
+                let idx = if s.selected_table < vis.len() { s.selected_table } else { 0 }
+                let full_name = "${vis[idx].database}.${vis[idx].name}"
+                s.pending_reqs.push(.CopyText { text: full_name, label: "table name" })
+            } else {
+                set_toast(mut s, "No table selected", true)
+            }
+            .Redraw
+        },
+        .CopyExplain => {
+            if !s.explain_text.trim().is_empty() {
+                s.pending_reqs.push(.CopyText { text: s.explain_text.clone(), label: "EXPLAIN plan" })
+            }
+            .Redraw
+        },
+        .CopyTableCardDdl => {
+            if s.table_card is .Some(tc) {
+                s.pending_reqs.push(.CopyText { text: tc.ddl.clone(), label: "table DDL" })
+            }
+            .Redraw
+        },
+        .ToggleTableCardDdl => {
+            s.table_card_raw_ddl = !s.table_card_raw_ddl
+            s.table_card_scroll = 0
+            .Redraw
+        },
+        .CopyHistoryItem { idx } => {
+            let vis = s.visible_history()
+            if idx < vis.len() {
+                s.pending_reqs.push(.CopyText { text: vis[idx].sql.clone(), label: "history SQL" })
+            }
+            .Redraw
+        },
+        .CopyInspector => {
+            if !s.inspector_text.is_empty() {
+                s.pending_reqs.push(.CopyText { text: s.inspector_text.clone(), label: s.inspector_title.clone() })
+            }
+            .Redraw
+        },
+        .InspectAi => {
+            let full = s.format_ai_full_text()
+            if full.is_empty() {
+                set_toast(mut s, "No AI output to expand yet", true)
+                return .Redraw
+            }
+            close_all_modals(mut s)
+            s.show_text_inspector = true
+            s.inspector_title = "AI Output (${s.ai_model_badge()} · ${s.ai_effort_label()})"
+            s.inspector_text = full
+            s.inspector_scroll = 0
+            .Redraw
+        },
+        .InspectError => {
+            if s.last_error.trim().is_empty() {
+                set_toast(mut s, "No SQL error to expand", true)
+                return .Redraw
+            }
+            close_all_modals(mut s)
+            s.show_text_inspector = true
+            s.inspector_title = "Full SQL Error (${s.current_conn_name()}/${s.active_db})"
+            s.inspector_text = s.last_error.clone()
+            s.inspector_scroll = 0
+            .Redraw
+        },
+        .InspectToast => {
+            let body = if !s.toast_msg.trim().is_empty() {
+                s.toast_msg.clone()
+            } else if !s.last_error.trim().is_empty() {
+                s.last_error.clone()
+            } else if !s.ai_error.trim().is_empty() {
+                s.ai_error.clone()
+            } else {
+                "Conn: ${s.current_conn_name()}/${s.active_db}"
+            }
+            close_all_modals(mut s)
+            s.show_text_inspector = true
+            s.inspector_title = "Full Status / Message"
+            s.inspector_text = body
+            s.inspector_scroll = 0
+            .Redraw
+        },
+        .InspectEditor => {
+            let txt = s.editor.text()
+            if txt.trim().is_empty() {
+                set_toast(mut s, "Editor is empty", true)
+                return .Redraw
+            }
+            close_all_modals(mut s)
+            s.show_text_inspector = true
+            s.inspector_title = "Full Editor SQL (Tab ${s.active_tab + 1})"
+            s.inspector_text = txt
+            s.inspector_scroll = 0
+            .Redraw
+        },
+        .PasteClipboard { target } => {
+            s.pending_reqs.push(.ReadClipboard { target })
+            .Redraw
+        },
+        .ClipboardPasted { target, text, err } => {
+            if err is .Some(emsg) {
+                set_toast(mut s, "Paste failed: ${emsg}", true)
+            } else if text is .Some(txt) {
+                if txt.is_empty() {
+                    set_toast(mut s, "Clipboard is empty", true)
+                } else if target == .AiInput {
+                    s.show_ai = true
+                    s.focus = .AiInput
+                    let _ = s.ai_input.paste(txt.clone())
+                    set_toast(mut s, "Pasted ${txt.len()} chars into AI Prompt", false)
+                } else {
+                    s.focus = .Editor
+                    let _ = s.editor.paste(txt.clone())
+                    sync_active_tab(mut s)
+                    set_toast(mut s, "Pasted ${txt.len()} chars into Editor", false)
+                }
+            }
+            .Redraw
+        },
         .ClearAi => {
             s.ai_answer = ""
             s.ai_thought = ""
+            s.ai_error = ""
             s.ai_input.clear()
             s.ai_scroll = 0
             s.ai_status = "Ready (${s.acp_command})"
@@ -1896,9 +2102,11 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
         .AiDone { err } => {
             s.ai_running = false
             if err is .Some(emsg) {
+                s.ai_error = emsg.clone()
                 s.ai_status = "Error: ${emsg}"
                 set_toast(mut s, "AI error: ${emsg}", true)
             } else {
+                s.ai_error = ""
                 s.ai_status = "Done (${s.ai_model_badge()} · ${s.ai_effort_label()})"
             }
             .Redraw
@@ -2115,6 +2323,8 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
                 update(mut s, .OpenHistory)
             } else if code == 111u32 { // o -> Recent conn/db picker
                 update(mut s, .OpenRecentPicker)
+            } else if code == 109u32 { // m -> Inspect full status/error message
+                update(mut s, .InspectToast)
             } else if code == 64u32 { // @ -> Cross-connection remotes picker
                 update(mut s, .OpenRemotesPicker)
             } else if code == 99u32 { // c -> Connection
@@ -2185,6 +2395,8 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
                 update(mut s, .ExplainAiSql)
             } else if code == 110u32 {
                 update(mut s, .ClearAi)
+            } else if code == 102u32 { // f -> Expand full AI output
+                update(mut s, .InspectAi)
             } else {
                 .Redraw
             }
@@ -2265,6 +2477,38 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
             }
         },
     }
+}
+
+priv fn handle_text_inspector_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || (!has_ctrl && code == 113u32) {
+        s.show_text_inspector = false
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        s.inspector_scroll += 2u32
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        s.inspector_scroll = if s.inspector_scroll >= 2u32 { s.inspector_scroll - 2u32 } else { 0u32 }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN || (has_ctrl && code == 100u32) {
+        s.inspector_scroll += 12u32
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP || (has_ctrl && code == 117u32) {
+        s.inspector_scroll = if s.inspector_scroll >= 12u32 { s.inspector_scroll - 12u32 } else { 0u32 }
+        return .Redraw
+    }
+    if !has_ctrl && code == 103u32 {
+        s.inspector_scroll = 0u32
+        return .Redraw
+    }
+    if !has_ctrl && code == 121u32 {
+        return update(mut s, .CopyInspector)
+    }
+    .None
 }
 
 priv fn handle_cell_preview_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
@@ -2459,6 +2703,12 @@ priv fn handle_history_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tu
     }
     if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
         if s.history_selected > 0 { s.history_selected -= 1 }
+        return .Redraw
+    }
+    if has_ctrl && (code == 121u32 || code == 89u32) {
+        if s.history_selected < vis.len() {
+            return update(mut s, .CopyHistoryItem { idx: s.history_selected })
+        }
         return .Redraw
     }
     if code == terminal.KEY_ENTER {
@@ -2713,6 +2963,9 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             }
 
             // Active modals take priority
+            if s.show_text_inspector {
+                return handle_text_inspector_key(mut s, code, mods)
+            }
             if s.show_cell_preview {
                 return handle_cell_preview_key(mut s, code, mods)
             }
@@ -3000,6 +3253,15 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                     return update(mut s, .ScrollAi { delta: 2 })
                 } else if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
                     return update(mut s, .ScrollAi { delta: -2 })
+                } else if code == terminal.KEY_PAGE_DOWN {
+                    return update(mut s, .ScrollAi { delta: 12 })
+                } else if code == terminal.KEY_PAGE_UP {
+                    return update(mut s, .ScrollAi { delta: -12 })
+                } else if !has_ctrl && code == 103u32 {
+                    s.ai_scroll = 0
+                    return .Redraw
+                } else if !has_ctrl && code == 102u32 {
+                    return update(mut s, .InspectAi)
                 } else if !has_ctrl && code == 121u32 {
                     return update(mut s, .CopyAi)
                 } else if !has_ctrl && code == 97u32 {

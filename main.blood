@@ -82,6 +82,28 @@ priv fn copy_to_clipboard(text: str) -> Option<str> needs { std.sys.Process, std
     .None
 }
 
+/// Cross-platform clipboard reader: pbpaste (macOS) -> wl-paste (Wayland) -> xclip/xsel (X11).
+priv fn read_from_clipboard() -> Result<str, str> needs { std.sys.Process } {
+    let cmds: Vec<(str, Vec<str>)> = []
+    cmds.push(("pbpaste", []))
+    cmds.push(("wl-paste", ["--no-newline"]))
+    cmds.push(("xclip", ["-selection", "clipboard", "-o"]))
+    cmds.push(("xsel", ["--clipboard", "--output"]))
+    for entry in cmds {
+        let (prog, args) = entry
+        let cmd = std.sys.command(prog)
+        for a in args {
+            cmd.args.push(a.clone())
+        }
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => continue,
+            std.sys.Nonzero { .. } => continue,
+        }
+        return .Ok(out.stdout)
+    }
+    .Err("clipboard read unavailable (pbpaste/wl-paste/xclip/xsel not found)")
+}
+
 priv fn dispatch_pending(
     mut state: AppState,
     db_sink: std.sync.Sink<WorkerReq>,
@@ -101,6 +123,7 @@ priv fn dispatch_pending(
             .LeaseExtraTunnels { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CancelQuery { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CopyText { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .ReadClipboard { .. } => { let _ = util_sink.try_send(req.clone()) },
             .SaveTab { .. } => { let _ = util_sink.try_send(req.clone()) },
             .AppendHistory { .. } => { let _ = util_sink.try_send(req.clone()) },
             .SaveRecentTargets { .. } => { let _ = util_sink.try_send(req.clone()) },
@@ -314,6 +337,17 @@ priv fn run_util_worker(
             .CopyText { text, label } => {
                 let err = copy_to_clipboard(text)
                 let _ = ui_tx.try_send(.Copied { label, err })
+                let _ = waker.wake()
+            },
+            .ReadClipboard { target } => {
+                match read_from_clipboard() {
+                    .Ok(txt) => {
+                        let _ = ui_tx.try_send(.ClipboardPasted { target, text: .Some(txt), err: .None })
+                    },
+                    .Err(emsg) => {
+                        let _ = ui_tx.try_send(.ClipboardPasted { target, text: .None, err: .Some(emsg) })
+                    },
+                }
                 let _ = waker.wake()
             },
             .SaveTab { dir, idx, sql } => {

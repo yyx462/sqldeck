@@ -549,7 +549,7 @@ test "Editor toggles auto-wrap / no-wrap (Space q l) and dynamically scrolls cur
 
     let app = tui.TestApp.new<AppMsg>(120u16, 36u16)
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("Wrap[ql]")
+    assert app.contains("Wrap")
     assert state.editor_scroll_x == 0u32
     assert app.contains("tail_marker")
 
@@ -559,7 +559,7 @@ test "Editor toggles auto-wrap / no-wrap (Space q l) and dynamically scrolls cur
     let _ = handle_event(mut state, key(108u32, 0u8), b"")
     assert !state.editor_wrap
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("NoWrap[ql]")
+    assert app.contains("NoWrap")
     assert state.editor_scroll_x > 0u32
     assert app.contains("tail_marker")
     let sx_wide = state.editor_scroll_x
@@ -575,4 +575,36 @@ test "Editor toggles auto-wrap / no-wrap (Space q l) and dynamically scrolls cur
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
     assert state.editor_scroll_x == 0u32
     assert app.contains("SELECT")
+}
+
+test "AI errors render untruncated with Expand Full + Copy and Text Inspector shows full text" {
+    let state = mk_state()
+    let long_err = "ACP detailed diagnostic error with unique_end_token_xyz_998877 that must never be hidden by ellipsis"
+    let _ = update(mut state, .AiDone { err: .Some(long_err.clone()) })
+    assert state.ai_error == long_err
+
+    let app = tui.TestApp.new<AppMsg>(120u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    // Wrapped AI output displays full error + Expand Full / Copy Error pills; Editor header has zero truncation!
+    assert app.contains("unique_end_token_xyz_998877")
+    assert app.contains("Expand Full")
+    assert app.contains("Copy Error")
+    assert app.contains("Full[m]")
+    assert !app.contains("Run[q…")
+
+    // Clicking/triggering InspectAi opens full-screen Text Inspector with Copy All[y]
+    let _ = update(mut state, .InspectAi)
+    assert state.show_text_inspector
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Copy All[y]")
+    assert app.contains("unique_end_token_xyz_998877")
+
+    // CopyAi works even on AI error (copies full diagnostic)
+    state.pending_reqs.clear()
+    let _ = update(mut state, .CopyAi)
+    assert state.pending_reqs.len() == 1
+
+    // ClipboardPasted inserts into AI prompt and Editor cleanly
+    let _ = update(mut state, .ClipboardPasted { target: .AiInput, text: .Some("explain join"), err: .None })
+    assert state.ai_input.text() == "explain join"
 }

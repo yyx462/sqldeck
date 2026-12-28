@@ -335,6 +335,7 @@ priv fn write_line(mut child: std.sys.IoChild, line: str) fails { AcpError } {
 priv fn drain_next_line(
     mut child: std.sys.IoChild,
     mut buf: std.bytes.Bytes,
+    mut err_buf: std.bytes.Bytes,
     timeout_ns: u64,
 ) -> Option<str> fails { AcpError } {
     let deadline = std.perf.now_ns() + timeout_ns
@@ -363,16 +364,41 @@ priv fn drain_next_line(
         if now >= deadline {
             fail AcpError { message: "ACP timed out waiting for agent response" }
         }
-        let rem = deadline - now
-        let wait_ns = if rem > 500_000_000 { 500_000_000 } else { rem }
-        let n = child.read_stdout_within(mut buf, wait_ns) catch {
-            e => fail AcpError { message: "ACP read failed: ${e}" }
+        // Drain stderr non-blockingly so verbose ACP agents never stall on a full stderr pipe.
+        let _ = child.read_stderr_within(mut err_buf, 1_000_000) catch {
+            std.sys.IoError { .. } => 0,
         }
-        if n == 0 {
-            let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
-            if exited.is_some() {
-                return .None
-            }
+        if err_buf.len() > 8192 {
+            let ev = err_buf.view_of()
+            let tail = std.bytes.Bytes.with_capacity(4096)
+            tail.push_bytes(ev[(ev.len() - 4096)..ev.len()])
+            err_buf = tail
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 250_000_000 { 250_000_000 } else { rem }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            child.read_stdout_within(mut buf, wait_ns)?
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0 {
+                    let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+                    if exited.is_some() {
+                        return .None
+                    }
+                }
+            },
+            .Err(e) => {
+                // `read_stdout_within` fails with `TimedOut` when a poll slice has no new bytes yet.
+                if e.kind == .TimedOut || e.is_interrupted() {
+                    let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+                    if exited.is_some() {
+                        return .None
+                    }
+                    continue
+                }
+                fail AcpError { message: "ACP read failed: ${e}" }
+            },
         }
     }
     .None
@@ -381,13 +407,23 @@ priv fn drain_next_line(
 priv fn wait_for_response(
     mut child: std.sys.IoChild,
     mut buf: std.bytes.Bytes,
+    mut err_buf: std.bytes.Bytes,
     want_id: u64,
     timeout_ns: u64,
     on_delta: (AcpDelta) -> (),
 ) -> (Option<str>, Option<AcpConfigCatalog>) fails { AcpError } {
     while true {
-        let maybe_line = drain_next_line(mut child, mut buf, timeout_ns)?
+        let maybe_line = drain_next_line(mut child, mut buf, mut err_buf, timeout_ns)?
         let .Some(line) = maybe_line else {
+            if err_buf.len() > 0 {
+                let stderr_tail = std.text.from_utf8_slice(err_buf.view_of()) catch {
+                    std.Malformed => "(non-UTF8 stderr)"
+                }
+                let trimmed_err = stderr_tail.trim()
+                if !trimmed_err.is_empty() {
+                    fail AcpError { message: "ACP agent exited before replying to request ${want_id}: ${trimmed_err}" }
+                }
+            }
             fail AcpError { message: "ACP agent exited before replying to request ${want_id}" }
         }
         let ev = parse_acp_line(line)
@@ -435,11 +471,12 @@ pub fn probe_acp_catalog(
 ) -> AcpConfigCatalog needs { std.sys.Process } fails { AcpError } {
     let child = spawn_acp_child(cwd, acp_command)?
     let rx_buf = std.bytes.Bytes.with_capacity(8192)
+    let err_buf = std.bytes.Bytes.with_capacity(1024)
     let res: Result<AcpConfigCatalog, AcpError> = try {
         write_line(mut child, build_init_req(1))?
-        let _ = wait_for_response(mut child, mut rx_buf, 1, 20_000_000_000, { _ => () })?
+        let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, 1, 20_000_000_000, { _ => () })?
         write_line(mut child, build_session_new_req(2, cwd))?
-        let (_, cat_opt) = wait_for_response(mut child, mut rx_buf, 2, 30_000_000_000, { _ => () })?
+        let (_, cat_opt) = wait_for_response(mut child, mut rx_buf, mut err_buf, 2, 30_000_000_000, { _ => () })?
         cat_opt ?? AcpConfigCatalog.empty()
     }
     child.close_stdin()
@@ -462,15 +499,16 @@ pub fn ask_acp(
 ) needs { std.sys.Process } fails { AcpError } {
     let child = spawn_acp_child(req.cwd, req.acp_command)?
     let rx_buf = std.bytes.Bytes.with_capacity(8192)
+    let err_buf = std.bytes.Bytes.with_capacity(1024)
 
     let res: Result<(), AcpError> = try {
         on_delta(.Status { text: "ACP initialize..." })
         write_line(mut child, build_init_req(1))?
-        let _ = wait_for_response(mut child, mut rx_buf, 1, 30_000_000_000, { _ => () })?
+        let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, 1, 30_000_000_000, { _ => () })?
 
         on_delta(.Status { text: "ACP session (${short_model_label(req.model)})..." })
         write_line(mut child, build_session_new_req(2, req.cwd))?
-        let (sid_opt, _) = wait_for_response(mut child, mut rx_buf, 2, 60_000_000_000, { _ => () })?
+        let (sid_opt, _) = wait_for_response(mut child, mut rx_buf, mut err_buf, 2, 60_000_000_000, { _ => () })?
         let .Some(sid) = sid_opt else {
             fail AcpError { message: "ACP session/new returned no sessionId" }
         }
@@ -478,18 +516,18 @@ pub fn ask_acp(
         let req_id: u64 = 3
         if !req.model.trim().is_empty() {
             write_line(mut child, build_set_config_req(req_id, sid, "model", req.model.trim()))?
-            let _ = wait_for_response(mut child, mut rx_buf, req_id, 20_000_000_000, { _ => () })?
+            let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, req_id, 20_000_000_000, { _ => () })?
             req_id += 1
         }
         if !req.effort.trim().is_empty() && req.effort.trim() != "default" {
             write_line(mut child, build_set_config_req(req_id, sid, "effort", req.effort.trim()))?
-            let _ = wait_for_response(mut child, mut rx_buf, req_id, 20_000_000_000, { _ => () })?
+            let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, req_id, 20_000_000_000, { _ => () })?
             req_id += 1
         }
         // Best-effort read-only plan mode (some ACP agents omit `mode` configOption).
         let mode_res: Result<(), AcpError> = try {
             write_line(mut child, build_set_config_req(req_id, sid, "mode", "plan"))?
-            let _ = wait_for_response(mut child, mut rx_buf, req_id, 10_000_000_000, { _ => () })?
+            let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, req_id, 10_000_000_000, { _ => () })?
         }
         if mode_res is .Err(_) {
             on_delta(.Status { text: "ACP agent using default mode..." })
@@ -499,7 +537,7 @@ pub fn ask_acp(
         let eff_tag = if req.effort.trim().is_empty() { "default" } else { req.effort.trim() }
         on_delta(.Status { text: "Thinking (${short_model_label(req.model)} · ${eff_tag})..." })
         write_line(mut child, build_prompt_req(req_id, sid, req.prompt))?
-        let _ = wait_for_response(mut child, mut rx_buf, req_id, 180_000_000_000, on_delta)?
+        let _ = wait_for_response(mut child, mut rx_buf, mut err_buf, req_id, 180_000_000_000, on_delta)?
     }
     child.close_stdin()
     std.sys.IoChild.abort(move child)
