@@ -292,22 +292,22 @@ priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
         if s.zoom_pane.is_some() {
             pill(mut v, "btn-zoom", if compact_hdr { "ZOOM" } else { "ZOOM[z]" }, .ToggleZoom, th.warn.foreground, th.raised, true)
         }
-        pill(mut v, "btn-remotes", if compact_hdr { "@Rem" } else { "@Rem[cr]" }, .OpenRemotesPicker, th.warn.foreground, th.raised, false)
-        pill(mut v, "btn-recent", if compact_hdr { "Jump" } else { "Jump[o]" }, .OpenRecentPicker, th.accent.foreground, th.raised, false)
+        pill(mut v, "btn-remotes", if compact_hdr { "@Rem" } else { "@Rem[@]" }, .OpenRemotesPicker, th.warn.foreground, th.raised, false)
+        pill(mut v, "btn-recent", if compact_hdr { "DB[c]" } else { "Conn/DB[c]" }, .OpenTargetPicker, th.accent.foreground, th.raised, false)
         pill(mut v, "btn-hist", if compact_hdr { "Hist" } else { "Hist[h]" }, .OpenHistory, th.quiet.foreground, th.raised, false)
         let ro_label = if compact_hdr {
             if s.readonly { "RO" } else { "RW" }
         } else {
-            if s.readonly { "RO[qw]" } else { "RW[qw]" }
+            if s.readonly { "RO[w]" } else { "RW[w]" }
         }
         let ro_fg = if s.readonly { th.ok.foreground } else { th.warn.foreground }
         pill(mut v, "btn-ro", ro_label, .ToggleReadonly, ro_fg, th.raised, true)
-        let m_lbl = if compact_hdr { "AI:${s.ai_model_badge()}" } else { "AI:${s.ai_model_badge()}[am]" }
+        let m_lbl = "AI:${s.ai_model_badge()}"
         pill(mut v, "btn-model", m_lbl, .OpenAiModelPicker, th.accent.foreground, th.raised, false)
         if !compact_hdr {
-            pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}[ae]", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
         }
-        pill(mut v, "btn-theme", if compact_hdr { s.theme_label() } else { "${s.theme_label()}[t]" }, .ToggleTheme, th.quiet.foreground, th.raised, false)
+        pill(mut v, "btn-theme", s.theme_label(), .ToggleTheme, th.quiet.foreground, th.raised, false)
         pill(mut v, "btn-help", "?", .ToggleHelp, th.quiet.foreground, th.raised, false)
     }
 }
@@ -329,10 +329,10 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
     ) { mut v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             v.text("SCHEMA", foreground: if focused { th.accent.foreground } else { th.title.foreground }, bold: true)
-            key_tag(mut v, "dd")
             v.spacer(.Fill, .fixed(1))
-            let db_badge = if s.databases.len() > 1 { "${s.active_db}(${s.databases.len()})[db]" } else { "${s.active_db}[db]" }
-            pill(mut v, "btn-db-pick", db_badge, .OpenDbPicker, th.accent.foreground, th.raised, false)
+            let db_name_disp = if s.active_db.is_empty() { "(auto)" } else { s.active_db.clone() }
+            let db_badge = if s.databases.len() > 1 { "${db_name_disp}(${s.databases.len()})[c]" } else { "${db_name_disp}[c]" }
+            pill(mut v, "btn-db-pick", db_badge, .OpenTargetPicker, th.accent.foreground, th.raised, false)
         }
         v.on_click(.FocusPane { pane: .Schema, insert: false })
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
@@ -899,37 +899,23 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     ) { mut v =>
         match s.leader {
             .Root => {
-                v.text("LEADER <Space>", foreground: th.accent.foreground, bold: true)
+                v.text("LEADER <Space> (1-hop)", foreground: th.accent.foreground, bold: true)
                 v.divider()
-                v.text("d  Schema (dd/dt/db/di/d/) ->", foreground: th.text.foreground)
-                v.text("a  AI (aa/ao/at/am/ap/as/av)->", foreground: th.text.foreground)
-                v.text("e  Editor   r  Results", foreground: th.text.foreground)
-                v.text("q  Query (qr/qe/qc/qw)     ->", foreground: th.text.foreground)
-                v.text("b  Tabs (bn/bx/1..9)       ->", foreground: th.text.foreground)
-                v.text("y  Copy/CSV (yc/yr/yt/yf)  ->", foreground: th.text.foreground)
-                v.text("w  Window resize  z  Zoom", foreground: th.text.foreground)
-                v.text("h  SQL History    o  Recent DB", foreground: th.text.foreground)
-                v.text("m  Inspect full status/error", foreground: th.accent.foreground)
-                v.text("c  Conn (1..9/h)  t  Theme", foreground: th.text.foreground)
-                v.text("?  Help           x  Quit", foreground: th.quiet.foreground)
-            },
-            .Data => {
-                v.text("LEADER <Space> d (Schema)", foreground: th.accent.foreground, bold: true)
-                v.divider()
-                v.text("d  Focus Schema panel", foreground: th.text.foreground)
-                v.text("t  Toggle Schema panel", foreground: th.text.foreground)
-                v.text("b  Pick Database (search)", foreground: th.text.foreground)
-                v.text("i  Table Card (DDL + sample)", foreground: th.text.foreground)
-                v.text("/  Filter tables (grep)", foreground: th.text.foreground)
+                v.text("r  Run (F5)      x  EXPLAIN (F6)", foreground: th.ok.foreground)
+                v.text("c  Conn / DB     @  Remotes", foreground: th.accent.foreground)
+                v.text("s  Schema (t)    a  AI (A menu)", foreground: th.text.foreground)
+                v.text("t  Toggle pane   z  Zoom pane", foreground: th.text.foreground)
+                v.text("y  Copy focused  f  Expand full", foreground: th.text.foreground)
+                v.text("h  SQL History   m  Full message", foreground: th.text.foreground)
+                v.text("w  RO / RW       l  Wrap / NoWrap", foreground: th.text.foreground)
+                v.text("b  Tabs (n/x/c)  ,  Settings  ->", foreground: th.text.foreground)
+                v.text("1..9 Quick conn  ?  Help (^Q quit)", foreground: th.quiet.foreground)
             },
             .Ai => {
-                v.text("LEADER <Space> a (AI)", foreground: th.accent.foreground, bold: true)
+                v.text("LEADER <Space> A (AI Actions)", foreground: th.accent.foreground, bold: true)
                 v.divider()
-                v.text("a  Focus AI Prompt", foreground: th.text.foreground)
-                v.text("o  Focus AI Output", foreground: th.text.foreground)
-                v.text("t  Toggle AI panel", foreground: th.text.foreground)
-                v.text("m  Pick ACP model (search)", foreground: th.text.foreground)
-                v.text("e  Pick ACP effort level", foreground: th.text.foreground)
+                v.text("a  Focus AI Prompt  o  AI Output", foreground: th.text.foreground)
+                v.text("m  Pick ACP model   e  Pick effort", foreground: th.text.foreground)
                 if !s.ai_presets.is_empty() {
                     v.text("r  Cycle local AI presets", foreground: th.text.foreground)
                 }
@@ -939,48 +925,21 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
                 v.text("f  Expand full AI output", foreground: th.accent.foreground)
                 v.text("n  New / clear AI chat", foreground: th.text.foreground)
             },
-            .Query => {
-                v.text("LEADER <Space> q (Query)", foreground: th.accent.foreground, bold: true)
-                v.divider()
-                v.text("r  Run query (F5)", foreground: th.text.foreground)
-                v.text("e  EXPLAIN indexes=1", foreground: th.text.foreground)
-                v.text("c  Clear editor", foreground: th.text.foreground)
-                v.text("w  Toggle RO / RW", foreground: th.text.foreground)
-                v.text("l  Toggle line wrap / no-wrap", foreground: th.text.foreground)
-            },
             .Tab => {
                 v.text("LEADER <Space> b (Tabs)", foreground: th.accent.foreground, bold: true)
                 v.divider()
                 v.text("n  New SQL tab (autosaved)", foreground: th.text.foreground)
                 v.text("x  Close current tab", foreground: th.text.foreground)
+                v.text("c  Clear editor", foreground: th.text.foreground)
                 v.text("1..9  Switch to tab N (or gt)", foreground: th.text.foreground)
             },
-            .Window => {
-                v.text("LEADER <Space> w (Window)", foreground: th.accent.foreground, bold: true)
+            .Settings => {
+                v.text("LEADER <Space> , (Settings)", foreground: th.accent.foreground, bold: true)
                 v.divider()
-                v.text("z  Zoom / restore active pane", foreground: th.text.foreground)
+                v.text("t  Toggle dark / light theme", foreground: th.text.foreground)
+                v.text("e  Export results to CSV", foreground: th.text.foreground)
                 v.text("h / l  Narrow / widen sidebar", foreground: th.text.foreground)
                 v.text("j / k  Grow / shrink editor", foreground: th.text.foreground)
-            },
-            .Copy => {
-                v.text("LEADER <Space> y (Copy/Export)", foreground: th.accent.foreground, bold: true)
-                v.divider()
-                v.text("c  Copy active cell", foreground: th.text.foreground)
-                v.text("r  Copy active row TSV", foreground: th.text.foreground)
-                v.text("t  Copy full results TSV", foreground: th.text.foreground)
-                v.text("f  Export CSV to ~/Downloads", foreground: th.text.foreground)
-                v.text("a  Copy AI answer", foreground: th.text.foreground)
-                v.text("s  Copy editor SQL", foreground: th.text.foreground)
-            },
-            .Conn => {
-                v.text("LEADER <Space> c (Conn)", foreground: th.accent.foreground, bold: true)
-                v.divider()
-                v.text("r  Remotes (@conn.db.table)", foreground: th.warn.foreground)
-                v.text("h  Recent conn/db picker [o]", foreground: th.accent.foreground)
-                let n = s.connections.len()
-                for i in 0..n {
-                    v.text("${i + 1}  ${s.connections[i].name} (:${s.connections[i].port})", foreground: th.text.foreground)
-                }
             },
             .Off => (),
         }
@@ -1178,6 +1137,124 @@ priv fn draw_remotes_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
             foreground: th.quiet.foreground,
             dim: true,
         )
+    }
+}
+
+priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_target_picker {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_target_items()
+    let cur_conn = s.current_conn_name()
+    let mw = modal_dim(v.width(), 92u16, 6u16)
+    let mh = modal_dim(v.height(), 26u16, 4u16)
+    tui.kit.modal(
+        mut v,
+        "target-picker-modal",
+        "Switch Connection & Database (${vis.len()}) — type 'conn db', Tab filter conn, Enter jump",
+        width: .fixed(mw),
+        height: .fixed(mh),
+    ) { mut v =>
+        // Connection filter tab strip (click or Tab to narrow)
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.sunken) { mut v =>
+            let all_on = s.target_conn_filter.is_none()
+            pill(
+                mut v,
+                "tp-all",
+                if all_on { "[All]" } else { "All" },
+                .SetTargetConnFilter { idx: .None },
+                if all_on { th.accent.foreground } else { th.quiet.foreground },
+                if all_on { th.selected } else { th.sunken },
+                all_on,
+            )
+            for ci in 0..s.connections.len() {
+                let c = s.connections[ci]
+                let on = s.target_conn_filter == .Some(ci)
+                let lbl = if on { "[${c.name}]" } else { c.name.clone() }
+                let fg = if on {
+                    th.accent.foreground
+                } else if c.kind == "mysql" {
+                    th.ok.foreground
+                } else {
+                    th.quiet.foreground
+                }
+                pill(
+                    mut v,
+                    "tp-c-${ci}",
+                    lbl,
+                    .SetTargetConnFilter { idx: .Some(ci) },
+                    fg,
+                    if on { th.selected } else { th.sunken },
+                    on,
+                )
+            }
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "target-filter-input",
+                mut s.target_filter,
+                "Fuzzy search conn + db (e.g. 'db agent', '95 algo', 'ck default')...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if vis.is_empty() {
+            v.text("(no matching connection / database)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 15
+            let start = if s.target_selected >= max_show { s.target_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
+            let i = start
+            while i < end {
+                let it = vis[i]
+                let sel = i == s.target_selected
+                let is_cur = it.conn == cur_conn && it.db == s.active_db
+                let prefix = if sel { "> " } else { "  " }
+                let db_lbl = if it.db.is_empty() { "(auto)" } else { it.db.clone() }
+                let badge = if is_cur {
+                    "  [active]"
+                } else if it.is_recent {
+                    "  [recent]"
+                } else {
+                    ""
+                }
+                let kind_tag = if it.kind == "mysql" { "MySQL" } else { "CH   " }
+                v.row_keyed(
+                    "tp-row-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    gap: 1,
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "${prefix}${kind_tag}",
+                        width: .fixed(8),
+                        height: .fixed(1),
+                        foreground: if it.kind == "mysql" { th.ok.foreground } else { th.link.foreground },
+                        bold: sel,
+                    )
+                    v.text(
+                        "${it.conn} / ${db_lbl}${badge}",
+                        width: .Fill,
+                        height: .fixed(1),
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        bold: sel || is_cur,
+                    )
+                }
+                v.on_click(.SelectTarget { conn: it.conn.clone(), db: it.db.clone() })
+                i += 1
+            }
+        }
+        v.divider()
+        v.text("Type multi-word filter · Tab cycle conn · Enter jump · Esc close", foreground: th.quiet.foreground, dim: true)
     }
 }
 
@@ -1645,15 +1722,18 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
         return
     }
     let th = v.theme()
-    tui.kit.modal(mut v, "help-modal", "SQLDECK Keymap (Esc to close)", width: .fixed(74), height: .Hug) { mut v =>
-        v.text("Editor [e] & AI Prompt [aa]: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)
-        v.text("  NORMAL: hjkl w/W/e/E/b/B/ge 0/^/$ gg/G f/F/t/T/; % · d/c/y+motion/obj · p/P r J u ^R", foreground: th.text.foreground)
-        v.text("  INSERT: Tab schema/@remote autocomplete · F5 / ^↵ run · ^C cancel", foreground: th.text.foreground)
-        v.text("Results [r]: Vim cell grid + Array/JSON inspection", foreground: th.accent.foreground, bold: true)
-        v.text("  hjkl 0 ^ $ gg G · Enter preview (Array/JSON) · a Array drill-down", foreground: th.text.foreground)
-        v.text("  w/W expand col(s) · e/E expand row · / grep · y cell · yy row · v/V stats+y", foreground: th.text.foreground)
-        v.text("Leader <Space>: d(d/t/b/i//) · a(a/o/t/m/e/p/s/v) · q(r/e/c/w) · b(n/x)", foreground: th.accent.foreground, bold: true)
-        v.text("  y(c/r/t/f/a/s) · o recent DB · c r/@ remotes · h history · z zoom · ^Q quit", foreground: th.text.foreground)
+    tui.kit.modal(mut v, "help-modal", "SQLDECK Keymap (Esc to close)", width: .fixed(76), height: .Hug) { mut v =>
+        v.text("1-Hop <Space> Leader (Quit: ^Q · Focus: ^h/^j/^k/^l):", foreground: th.accent.foreground, bold: true)
+        v.text("  r Run (F5, stmt-at-cursor) · x EXPLAIN (F6) · c Conn/DB · @ Remotes", foreground: th.text.foreground)
+        v.text("  s Schema · a AI Prompt · A AI menu · t Toggle sidebar · z Zoom", foreground: th.text.foreground)
+        v.text("  y Copy focused · f Expand full · h History · w RO/RW · l Wrap · , Settings", foreground: th.text.foreground)
+        v.text("Editor & AI Prompt: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)
+        v.text("  NORMAL: hjkl w/W/e/E/b/B/ge 0/^/$ gg/G f/F/t/T/; % · d/c/y+obj · p/P u ^R", foreground: th.text.foreground)
+        v.text("  INSERT: Tab autocomplete · F5/^↵ run stmt at cursor · F6 EXPLAIN · ^C cancel", foreground: th.text.foreground)
+        v.text("Focused Pane Shortcuts:", foreground: th.accent.foreground, bold: true)
+        v.text("  Schema: Enter preview+run · e load only · i Card · / grep · y copy · t hide", foreground: th.text.foreground)
+        v.text("  Results: hjkl · Enter Full cell · a Array · w/e expand · y/yy copy · v/V stats", foreground: th.text.foreground)
+        v.text("  AI Out: j/k scroll · f Full · y copy · p/a apply · m model · e effort · t hide", foreground: th.text.foreground)
         v.text("Cross-connection SQL (zero-credential; creds injected on run):", foreground: th.warn.foreground, bold: true)
         v.text("  @mysql-app.app.users · @ch-analytics.default.events · mysql(@mysql-app,'app','users')", foreground: th.text.foreground)
         v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
@@ -1843,6 +1923,7 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
             v.text(right_hint, foreground: th.faint.foreground, dim: true)
         }
         draw_leader_overlay(s, mut v)
+        draw_target_picker_overlay(mut s, mut v)
         draw_ai_model_picker_overlay(mut s, mut v)
         draw_ai_effort_picker_overlay(s, mut v)
         draw_remotes_picker_overlay(mut s, mut v)

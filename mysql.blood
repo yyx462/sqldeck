@@ -711,6 +711,20 @@ pub fn pick_default_mysql_db(dbs: Vec<str>, preferred: str) -> str {
     if dbs.len() > 0 { dbs[0].clone() } else { "" }
 }
 
+/// Lists all databases on a MySQL connection (`SHOW DATABASES`).
+pub fn list_mysql_databases(conn: Connection) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let sock = mysql_connect(conn, "")?
+    defer mysql_close(move sock)
+    let db_res = mysql_query_on_sock(mut sock, "SHOW DATABASES", 1000)?
+    let dbs: Vec<str> = []
+    for row in db_res.rows {
+        if row.len() > 0 {
+            dbs.push(row[0].clone())
+        }
+    }
+    dbs
+}
+
 /// Loads databases, tables, and columns over ONE MySQL connection (avoiding 3x handshake RTTs).
 pub fn load_mysql_schema(
     conn: Connection,

@@ -82,3 +82,15 @@ test "base64_encode encodes RFC 4648 strings for OSC 52 clipboard fallback" {
     assert base64_encode(std.bytes.of_str("sqldeck").view_of()) == "c3FsZGVjaw=="
     assert base64_encode(std.bytes.of_str("").view_of()) == ""
 }
+
+test "extract_statement_at_cursor picks only the active statement and respects quotes/comments" {
+    let buf = "SELECT 'a;b' AS x;\n-- comment ; ignored\nSELECT 2 AS y;\nSELECT 3 AS z"
+    // Caret in first statement (even near quoted semicolon)
+    assert extract_statement_at_cursor(buf, 8) == "SELECT 'a;b' AS x"
+    // Caret in second statement
+    assert extract_statement_at_cursor(buf, 45) == "-- comment ; ignored\nSELECT 2 AS y"
+    // Caret in third statement
+    assert extract_statement_at_cursor(buf, 62) == "SELECT 3 AS z"
+    // Single statement without semicolon
+    assert extract_statement_at_cursor("  SELECT 1  ", 3) == "SELECT 1"
+}

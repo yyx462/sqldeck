@@ -147,6 +147,138 @@ pub fn escape_ident(s: str) -> str {
     "`${escaped}`"
 }
 
+/// Extracts the single `;`-delimited SQL statement containing `caret` (DataGrip scratchpad style).
+/// Respects single/double/backtick quotes and `--` / `/* */` comments.
+pub fn extract_statement_at_cursor(sql: str, caret: u64) -> str {
+    let n = sql.len()
+    if n == 0 {
+        return ""
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let stmt_start: u64 = 0
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let in_line_comment = false
+    let in_block_comment = false
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if in_line_comment {
+            if b == 10u8 {
+                in_line_comment = false
+            }
+            i += 1
+            continue
+        }
+        if in_block_comment {
+            if b == 42u8 && i + 1 < n && sql.byte(i + 1) == 47u8 {
+                in_block_comment = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_single {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 39u8 {
+                if i + 1 < n && sql.byte(i + 1) == 39u8 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if in_backtick {
+            if b == 96u8 {
+                in_backtick = false
+            }
+            i += 1
+            continue
+        }
+        if b == 45u8 && i + 1 < n && sql.byte(i + 1) == 45u8 {
+            in_line_comment = true
+            i += 2
+            continue
+        }
+        if b == 47u8 && i + 1 < n && sql.byte(i + 1) == 42u8 {
+            in_block_comment = true
+            i += 2
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 96u8 {
+            in_backtick = true
+            i += 1
+            continue
+        }
+        if b == 59u8 { // ';'
+            ranges.push((stmt_start, i))
+            stmt_start = i + 1
+        }
+        i += 1
+    }
+    if stmt_start <= n {
+        ranges.push((stmt_start, n))
+    }
+
+    // Keep only non-empty statements (preserving their raw span for cursor matching).
+    let non_empty: Vec<(u64, u64, str)> = []
+    for rng in ranges {
+        let (s0, s1) = rng
+        let piece = if s0 < s1 { sql[s0..s1].trim() } else { "" }
+        if !piece.is_empty() {
+            non_empty.push((s0, s1, piece))
+        }
+    }
+    if non_empty.is_empty() {
+        return sql.trim()
+    }
+    let c = if caret <= n { caret } else { n }
+    // 1. Direct span hit (caret inside or right on trailing ';')
+    for entry in non_empty {
+        let (s0, s1, txt) = entry
+        if c >= s0 && c <= s1 {
+            return txt.clone()
+        }
+    }
+    // 2. Otherwise pick the closest preceding non-empty statement, or the first one.
+    let best = non_empty[0].2.clone()
+    for entry in non_empty {
+        let (s0, _, txt) = entry
+        if s0 <= c {
+            best = txt.clone()
+        }
+    }
+    best
+}
+
 @derive(std.Eq)
 pub struct ClickHouseUrlOpts {
     pub readonly: bool = true,

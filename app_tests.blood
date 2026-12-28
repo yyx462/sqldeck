@@ -105,8 +105,7 @@ test "TUI renders shortcut badges, SQL highlighting, and visible NORMAL cursor" 
 
     assert app.contains("SQLDECK")
     assert app.contains("[c]")
-    assert app.contains("[dd]")
-    assert app.contains("[db]")
+    assert app.contains("SCHEMA")
     assert app.contains("[e]")
     assert app.contains("[r]")
     assert app.contains("[ao]")
@@ -119,7 +118,7 @@ test "TUI renders shortcut badges, SQL highlighting, and visible NORMAL cursor" 
     let _ = update(mut state, .ToggleTheme)
     assert state.theme_label() == "light"
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("light[t]")
+    assert app.contains("light")
 }
 
 test "Leader popup renders completely without ellipsis cropping" {
@@ -128,14 +127,14 @@ test "Leader popup renders completely without ellipsis cropping" {
 
     state.leader = .Root
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("LEADER <Space>")
-    assert app.contains("d  Schema (dd/dt/db/di/d/) ->")
-    assert app.contains("w  Window resize  z  Zoom")
+    assert app.contains("LEADER <Space> (1-hop)")
+    assert app.contains("r  Run (F5)      x  EXPLAIN (F6)")
+    assert app.contains("c  Conn / DB     @  Remotes")
     assert !app.contains("…")
 
-    state.leader = .Data
+    state.leader = .Settings
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("i  Table Card (DDL + sample)")
+    assert app.contains("t  Toggle dark / light theme")
     assert !app.contains("…")
 }
 
@@ -203,8 +202,8 @@ test "Results Vim nav: hjkl, ^, y/yy, v visual stats+copy, / filter, Array drill
 
     state.pending_reqs.clear()
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(121u32, 0u8), b"")
-    let _ = handle_event(mut state, key(102u32, 0u8), b"")
+    let _ = handle_event(mut state, key(44u32, 0u8), b"")
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
     assert state.pending_reqs.len() == 1
 
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
@@ -310,36 +309,41 @@ test "Table Card renders structured Columns table, toggles raw DDL (d), and scro
     assert app.contains("CREATE TABLE default.items")
 }
 
-test "Space o opens unified conn/db history picker, filters across conn/db, and jumps in one shot" {
+test "Space c opens unified Conn + DB switcher, fuzzy filters across connections, and remembers DB + tabs per conn" {
     let state = mk_state()
+    state.editor.set_text("SELECT 1 -- ch-prod scratchpad")
     let _ = update(mut state, .SelectDb { name: "analytics" })
+    let _ = update(mut state, .ConnDbsCached { conn_name: "ch-analytics", dbs: ["default", "events_us"] })
     let _ = update(mut state, .SelectConn { idx: 1 })
     let _ = update(mut state, .SelectDb { name: "events_us" })
     assert state.active_conn == 1
     assert state.active_db == "events_us"
     assert state.recent_targets[0] == RecentTarget { conn: "ch-analytics", db: "events_us" }
 
+    // Space c opens unified Conn + DB modal (no separate [c] -> [db] needed!)
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(111u32, 0u8), b"")
-    assert state.show_recent_picker
+    let _ = handle_event(mut state, key(99u32, 0u8), b"")
+    assert state.show_target_picker
 
     let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("Recent Connections & Databases")
+    assert app.contains("Switch Connection & Database")
     assert app.contains("ch-prod / analytics")
 
-    let _ = state.recent_filter.insert("ch-prod/ana")
-    assert state.visible_recent_targets().len() == 1
+    // Multi-word fuzzy filter: "prod ana" matches "ch-prod / analytics"
+    let _ = state.target_filter.insert("prod ana")
+    assert state.visible_target_items().len() == 1
     state.pending_reqs.clear()
     let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
-    assert !state.show_recent_picker
+    assert !state.show_target_picker
     assert state.active_conn == 0
     assert state.active_db == "analytics"
+    assert state.editor.text() == "SELECT 1 -- ch-prod scratchpad"
     assert state.recent_targets[0] == RecentTarget { conn: "ch-prod", db: "analytics" }
     assert state.pending_reqs.len() == 1
 }
 
-test "Space c r opens Remotes Picker (zero secrets rendered), Enter inserts @conn., Tab loads discovery SQL, and AI prompt carries safe remotes" {
+test "Space @ opens Remotes Picker (zero secrets rendered), Enter inserts @conn., Tab loads discovery SQL, and AI prompt carries safe remotes" {
     let state = mk_state()
     state.editor.set_text("SELECT * FROM ")
     let _ = handle_event(mut state, key(36u32, 0u8), b"")
@@ -347,8 +351,7 @@ test "Space c r opens Remotes Picker (zero secrets rendered), Enter inserts @con
     let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
 
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(99u32, 0u8), b"")
-    let _ = handle_event(mut state, key(114u32, 0u8), b"")
+    let _ = handle_event(mut state, key(64u32, 0u8), b"")
     assert state.show_remotes_picker
 
     let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
@@ -389,13 +392,13 @@ test "Space c r opens Remotes Picker (zero secrets rendered), Enter inserts @con
     }
 }
 
-test "Dynamic ACP Model (Space a m) and Effort (Space a e) pickers discover, filter, select, and persist prefs" {
+test "Dynamic ACP Model (Space A m) and Effort (Space A e) pickers discover, filter, select, and persist prefs" {
     let state = mk_state()
     state.pending_reqs.clear()
 
-    // Space a m opens ACP Model Picker and queues ProbeAiCatalog
+    // Space A m opens ACP Model Picker and queues ProbeAiCatalog
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    let _ = handle_event(mut state, key(65u32, 0u8), b"")
     let _ = handle_event(mut state, key(109u32, 0u8), b"")
     assert state.show_ai_model_picker
     assert state.ai_catalog_loading
@@ -432,9 +435,9 @@ test "Dynamic ACP Model (Space a m) and Effort (Space a e) pickers discover, fil
     assert state.ai_model == "acme/reasoning-pro"
     assert state.ai_model_badge() == "reasoning-pro"
 
-    // Space a e opens Effort Picker, move down twice to "high", press Enter
+    // Space A e opens Effort Picker, move down twice to "high", press Enter
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    let _ = handle_event(mut state, key(65u32, 0u8), b"")
     let _ = handle_event(mut state, key(101u32, 0u8), b"")
     assert state.show_ai_effort_picker
     let _ = handle_event(mut state, key(106u32, 0u8), b"") // j -> low
@@ -478,7 +481,7 @@ test "Entering view leases tunnels asynchronously with live spinner, transitions
     assert state.boot_phase == .LoadingSchema
     assert state.pending_reqs.len() == 2
     assert state.pending_reqs[0] is .LoadSchema { .. }
-    assert state.pending_reqs[1] is .LeaseExtraTunnels { .. }
+    assert state.pending_reqs[1] is .WarmAllDbs { .. }
 
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
     assert app.contains("2 tunnels active via my-tunnel-cli")
@@ -553,9 +556,8 @@ test "Editor toggles auto-wrap / no-wrap (Space q l) and dynamically scrolls cur
     assert state.editor_scroll_x == 0u32
     assert app.contains("tail_marker")
 
-    // Toggle to No-Wrap via Space q l -> horizontal scroll follows cursor to show tail_marker!
+    // Toggle to No-Wrap via 1-hop Space l -> horizontal scroll follows cursor to show tail_marker!
     let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(113u32, 0u8), b"")
     let _ = handle_event(mut state, key(108u32, 0u8), b"")
     assert !state.editor_wrap
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
@@ -607,4 +609,55 @@ test "AI errors render untruncated with Expand Full + Copy and Text Inspector sh
     // ClipboardPasted inserts into AI prompt and Editor cleanly
     let _ = update(mut state, .ClipboardPasted { target: .AiInput, text: .Some("explain join"), err: .None })
     assert state.ai_input.text() == "explain join"
+}
+
+test "1-hop EXPLAIN (Space x / F6), focus-aware t toggle, statement-at-cursor, and 1-Enter Schema preview-and-run" {
+    let state = mk_state()
+    state.editor.set_text("SELECT 1 AS first;\nSELECT 2 AS second")
+    // Move cursor to line 2 (`j`) -> Run executes ONLY `SELECT 2 AS second`!
+    let _ = handle_event(mut state, key(106u32, 0u8), b"")
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(114u32, 0u8), b"")
+    if state.pending_reqs[0] is .ExecSql { sql, .. } {
+        assert sql == "SELECT 2 AS second"
+    } else {
+        assert false
+    }
+
+    // F6 / Space x triggers EXPLAIN on statement under cursor!
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(terminal.KEY_F1 + 5u32, 0u8), b"")
+    assert state.show_explain
+    if state.pending_reqs[0] is .ExplainSql { sql, .. } {
+        assert sql == "SELECT 2 AS second"
+    } else {
+        assert false
+    }
+    state.show_explain = false
+
+    // Focus Schema (`Space s`), press `t` -> hides Schema; `Space s` brings it back!
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(115u32, 0u8), b"")
+    assert state.focus == .Schema
+    let _ = handle_event(mut state, key(116u32, 0u8), b"")
+    assert !state.show_schema
+    assert state.focus == .Editor
+
+    // Reopen Schema and press Enter on a table -> loads AND runs preview immediately!
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(115u32, 0u8), b"")
+    assert state.show_schema
+    let tbls: Vec<TableInfo> = [TableInfo { database: "default", name: "orders", engine: "MergeTree", total_rows: 50 }]
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols: [], err: .None })
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert state.editor.text().contains("default.orders")
+    assert state.query_running
+    let ran = for r in state.pending_reqs {
+        if r is .ExecSql { .. } { break true }
+    } else {
+        false
+    }
+    assert ran
 }

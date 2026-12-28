@@ -121,6 +121,8 @@ priv fn dispatch_pending(
             .ProbeAiCatalog { .. } => { let _ = ai_sink.try_send(req.clone()) },
             .AskAi { .. } => { let _ = ai_sink.try_send(req.clone()) },
             .LeaseExtraTunnels { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .WarmAllDbs { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .LoadConnTabs { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CancelQuery { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CopyText { .. } => { let _ = util_sink.try_send(req.clone()) },
             .ReadClipboard { .. } => { let _ = util_sink.try_send(req.clone()) },
@@ -369,6 +371,49 @@ priv fn run_util_worker(
         match req {
             .LeaseExtraTunnels { tunnel_cmd, ids } => {
                 let _ = lease_tunnels_quiet(tunnel_cmd, ids)
+            },
+            .WarmAllDbs { conns, tunnel_cmd } => {
+                if !tunnel_cmd.trim().is_empty() {
+                    let extra_ids: Vec<str> = []
+                    let k: u64 = 1
+                    while k < conns.len() {
+                        if conns[k].has_tunnel {
+                            extra_ids.push(conns[k].id.clone())
+                        }
+                        k += 1
+                    }
+                    if !extra_ids.is_empty() {
+                        let _ = lease_tunnels_quiet(tunnel_cmd, extra_ids)
+                    }
+                }
+                // Warm database lists across secondary connections in parallel so `Space c` is instant!
+                let n = conns.len()
+                let idx: u64 = 1
+                while idx < n {
+                    let c = conns[idx].clone()
+                    let res: Result<Vec<str>, DbError> = if c.kind == "mysql" {
+                        try { list_mysql_databases(c)? }
+                    } else {
+                        try { list_databases(c)? }
+                    }
+                    if res is .Ok(dbs) && !dbs.is_empty() {
+                        let _ = ui_tx.try_send(.ConnDbsCached { conn_name: c.name.clone(), dbs })
+                        let _ = waker.wake()
+                    }
+                    idx += 1
+                }
+            },
+            .LoadConnTabs { dir, conn_name, is_mysql } => {
+                let loaded = load_saved_tabs(dir)
+                let final_tabs = if loaded.is_empty() {
+                    let t: Vec<str> = []
+                    t.push(if is_mysql { DEFAULT_MYSQL_SQL.clone() } else { DEFAULT_SQL.clone() })
+                    t
+                } else {
+                    loaded
+                }
+                let _ = ui_tx.try_send(.ConnTabsLoaded { conn_name, tabs: final_tabs })
+                let _ = waker.wake()
             },
             .CancelQuery { conn, query_id } => {
                 let res: Result<(), DbError> = if conn.kind == "mysql" {
