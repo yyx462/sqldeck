@@ -17,7 +17,7 @@ jobs:
     name: Public Hygiene & Version Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run public hygiene check
         run: sh ./scripts/check_public_hygiene.sh
 
@@ -33,17 +33,20 @@ jobs:
           - os: macos-latest
             asset: blood-0.0.24-macos-arm64.tar.gz
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood v${{ env.BLOOD_VERSION }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.asset }}" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C /tmp
-          find /tmp -maxdepth 3 -type f -name blood -exec mv {} "$HOME/.local/bin/blood" \;
-          chmod +x "$HOME/.local/bin/blood"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          INSTALL_DIR="$HOME/.blood-ci"
+          rm -rf "$INSTALL_DIR"
+          mkdir -p "$INSTALL_DIR"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.asset }}" -o "$INSTALL_DIR/blood.tar.gz"
+          tar -xzf "$INSTALL_DIR/blood.tar.gz" -C "$INSTALL_DIR"
+          BLOOD_BIN="$(find "$INSTALL_DIR" -maxdepth 3 -type f -name blood | head -n 1)"
+          test -n "$BLOOD_BIN"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
       - name: Verify Blood toolchain
         run: blood --version
       - name: Check, lint, test, and build
