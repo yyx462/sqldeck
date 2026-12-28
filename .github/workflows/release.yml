@@ -22,7 +22,7 @@ jobs:
           - os: ubuntu-latest
             asset: blood-0.0.24-linux-x86_64.tar.gz
             target: sqldeck-linux-x86_64
-          - os: macos-latest
+          - os: macos-14
             asset: blood-0.0.24-macos-arm64.tar.gz
             target: sqldeck-macos-arm64
     steps:

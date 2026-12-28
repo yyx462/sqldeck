@@ -22,15 +22,17 @@ jobs:
         run: sh ./scripts/check_public_hygiene.sh
 
   blood:
-    name: Blood Check, Lint, Test & Build (${{ matrix.os }})
+    name: Blood Check, Lint, Test & Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: ubuntu-latest
+            os: ubuntu-latest
             asset: blood-0.0.24-linux-x86_64.tar.gz
-          - os: macos-latest
+          - label: macos-latest
+            os: macos-14
             asset: blood-0.0.24-macos-arm64.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

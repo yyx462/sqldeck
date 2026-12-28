@@ -26,6 +26,24 @@ priv fn run_tunnel_cli(tunnel_cmd: str, args: Vec<str>) -> Result<std.sys.Output
     .Ok(out)
 }
 
+/// Ensures tunnel forwards are up silently (for async TUI boot). Returns an error string on failure.
+pub fn lease_tunnels_quiet(tunnel_cmd: str, ids: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    if tunnel_cmd.trim().is_empty() || ids.is_empty() {
+        return .None
+    }
+    let up_args: Vec<str> = []
+    up_args.push("up")
+    for id in ids {
+        up_args.push(id.clone())
+    }
+    up_args.push("--holder")
+    up_args.push("sqldeck")
+    match run_tunnel_cli(tunnel_cmd, up_args) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
 /// Ensures tunnel forwards are up for every tunneled connection under holder `sqldeck`.
 /// No-op when `tunnel_cmd` is empty (direct-connection users).
 pub fn lease_tunnels(tunnel_cmd: str, ids: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {

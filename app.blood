@@ -1,6 +1,14 @@
 namespace sqldeck
 
 @derive(std.Eq, std.Show, Copy)
+pub enum BootPhase {
+    OpeningTunnels,
+    LoadingSchema,
+    Welcome,
+    Ready,
+}
+
+@derive(std.Eq, std.Show, Copy)
 pub enum Pane {
     Schema,
     Editor,
@@ -32,6 +40,7 @@ pub enum ResultVisual {
 @derive(std.Eq)
 pub enum WorkerReq {
     // DB worker lane
+    LeaseTunnels { tunnel_cmd: str, ids: Vec<str> },
     LoadSchema { conn: Connection, database: str },
     ExecSql { conn: Connection, database: str, sql: str, readonly: bool, query_id: str, remotes: Vec<RemoteTarget> },
     ExplainSql { conn: Connection, database: str, sql: str, remotes: Vec<RemoteTarget> },
@@ -105,6 +114,9 @@ pub enum AppMsg {
     SelectResultCell { row: u64, col: u64 },
     LoadHistoryItem { idx: u64 },
     QuitApp,
+    BootTick,
+    TunnelsReady { err: Option<str> },
+    DismissBoot,
     SchemaLoaded { dbs: Vec<str>, tables: Vec<TableInfo>, cols: Vec<TableColumnEntry>, err: Option<str> },
     QueryDone { sql: str, result: Option<QueryResult>, err: Option<str> },
     ExplainDone { text: Option<str>, err: Option<str> },
@@ -221,6 +233,11 @@ pub struct AppState {
     pub ai_scroll: u32,
 
     pub focus: Pane,
+    pub boot_phase: BootPhase,
+    pub boot_tick: u64,
+    pub boot_tunnel_cmd: str,
+    pub boot_tunnel_count: u64,
+    pub boot_err: str,
     pub show_schema: bool,
     pub show_ai: bool,
     pub zoom_pane: Option<Pane>,
@@ -365,7 +382,16 @@ pub fn AppState.new_with_storage(
     let ai_input = tui.TextInputState.multiline()
     let pending: Vec<WorkerReq> = []
     let schema_loading = false
-    if connections.len() > 0 {
+    let tun_ids = tunnel_conn_ids(connections)
+    let tun_cmd = app_cfg.tunnel_command.trim()
+    let boot_tunnel_count = tun_ids.len()
+    let boot_phase = BootPhase.Ready
+    if connections.is_empty() {
+        boot_phase = .Welcome
+    } else if !tun_cmd.is_empty() && !tun_ids.is_empty() {
+        boot_phase = .OpeningTunnels
+        pending.push(.LeaseTunnels { tunnel_cmd: tun_cmd.clone(), ids: tun_ids })
+    } else {
         pending.push(.LoadSchema { conn: connections[0].clone(), database: active_db.clone() })
         schema_loading = true
     }
@@ -477,6 +503,11 @@ pub fn AppState.new_with_storage(
         ai_effort_selected: 0,
         ai_scroll: 0,
         focus: .Editor,
+        boot_phase,
+        boot_tick: 0,
+        boot_tunnel_cmd: tun_cmd,
+        boot_tunnel_count,
+        boot_err: "",
         show_schema: true,
         show_ai: true,
         zoom_pane: .None,
@@ -1677,8 +1708,30 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             sync_active_tab(mut s)
             .Quit
         },
+        .BootTick => {
+            s.boot_tick += 1
+            .Redraw
+        },
+        .TunnelsReady { err } => {
+            if err is .Some(emsg) {
+                s.boot_err = emsg.clone()
+                set_toast(mut s, "Tunnel: ${emsg}", true)
+            }
+            if s.boot_phase == .OpeningTunnels {
+                s.boot_phase = .LoadingSchema
+            }
+            queue_load_schema(mut s)
+            .Redraw
+        },
+        .DismissBoot => {
+            s.boot_phase = .Ready
+            .Redraw
+        },
         .SchemaLoaded { dbs, tables, cols, err } => {
             s.schema_loading = false
+            if s.boot_phase == .LoadingSchema {
+                s.boot_phase = .Ready
+            }
             if err is .Some(emsg) {
                 set_toast(mut s, "Schema: ${emsg}", true)
             } else {
@@ -2709,6 +2762,14 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             // Global quit: Ctrl+Q
             if has_ctrl && (code == 113u32 || code == 81u32) {
                 return update(mut s, .QuitApp)
+            }
+
+            // Entering / Welcome splash: Enter, Esc, or Space skips straight into workspace
+            if s.boot_phase != .Ready {
+                if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || (!has_ctrl && !has_alt && code == 32u32) {
+                    return update(mut s, .DismissBoot)
+                }
+                return .None
             }
 
             // Ctrl+C cancels an in-flight ClickHouse query instead of quitting!

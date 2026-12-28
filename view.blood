@@ -1396,8 +1396,137 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
+priv fn boot_spinner(tick: u64) -> str {
+    let idx = tick % 10
+    if idx == 0 { "⠋" }
+    else if idx == 1 { "⠙" }
+    else if idx == 2 { "⠹" }
+    else if idx == 3 { "⠸" }
+    else if idx == 4 { "⠼" }
+    else if idx == 5 { "⠴" }
+    else if idx == 6 { "⠦" }
+    else if idx == 7 { "⠧" }
+    else if idx == 8 { "⠇" }
+    else { "⠏" }
+}
+
+priv fn format_boot_elapsed(tick: u64) -> str {
+    let tenths = (tick * 12) / 10
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+priv fn draw_boot_view(s: AppState, mut v: tui.View<AppMsg>) {
+    let th = v.theme()
+    let sp = boot_spinner(s.boot_tick)
+    v.col_keyed(
+        "boot-stage",
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        justify: .Center,
+        align: .Center,
+    ) { mut v =>
+        v.col_keyed(
+            "boot-card",
+            width: .fixed(68),
+            height: .Hug,
+            border: .Rounded,
+            border_color: th.border_focus,
+            background: th.overlay,
+            padding: .all(1),
+            gap: 0,
+        ) { mut v =>
+            v.text("  ███████  ██████  ██      ██████  ███████  ██████ ██   ██", foreground: th.accent.foreground, bold: true)
+            v.text("  ██      ██    ██ ██      ██   ██ ██      ██      ██  ██ ", foreground: th.accent.foreground, bold: true)
+            v.text("  ███████ ██    ██ ██      ██   ██ █████   ██      █████  ", foreground: th.accent.foreground, bold: true)
+            v.text("       ██ ██ ▄▄ ██ ██      ██   ██ ██      ██      ██  ██ ", foreground: th.link.foreground, bold: true)
+            v.text("  ███████  ██████  ███████ ██████  ███████  ██████ ██   ██", foreground: th.link.foreground, bold: true)
+            v.divider()
+            v.text("  v${APP_VERSION} · Vim-native terminal SQL IDE · pure Blood", foreground: th.quiet.foreground)
+            v.spacer(.Fill, .fixed(1))
+
+            if s.boot_phase == .Welcome {
+                v.text("  No connections configured yet.", foreground: th.warn.foreground, bold: true)
+                v.spacer(.Fill, .fixed(1))
+                v.text("  1. Run  sqldeck --init  to create ~/.config/sqldeck/connections.ini (0600)", foreground: th.text.foreground)
+                v.text("  2. Add a ClickHouse HTTP(S) connection (plus optional @mysql / @ch remotes)", foreground: th.text.foreground)
+                v.text("  3. Relaunch  sqldeck  — or press Enter / Esc to explore the workspace", foreground: th.text.foreground)
+                v.spacer(.Fill, .fixed(1))
+                v.text("  Highlights: @conn.db.table cross-DB joins · Space a m ACP models · Space ? help", foreground: th.quiet.foreground, dim: true)
+            } else {
+                let tun_done = s.boot_phase == .LoadingSchema
+                let tun_mark = if tun_done { "✓" } else { sp.clone() }
+                let tun_fg = if !s.boot_err.is_empty() {
+                    th.danger.foreground
+                } else if tun_done {
+                    th.ok.foreground
+                } else {
+                    th.warn.foreground
+                }
+                let tun_desc = if !s.boot_err.is_empty() {
+                    s.boot_err.clone()
+                } else if tun_done {
+                    "${s.boot_tunnel_count} tunnels active via ${s.boot_tunnel_cmd}"
+                } else {
+                    "opening ${s.boot_tunnel_count} forwards via ${s.boot_tunnel_cmd}... (${format_boot_elapsed(s.boot_tick)})"
+                }
+
+                let sch_mark = if tun_done { sp.clone() } else { "·" }
+                let sch_fg = if tun_done { th.accent.foreground } else { th.faint.foreground }
+                let sch_desc = if tun_done {
+                    "connecting to ${s.current_conn_name()}/${s.active_db}..."
+                } else {
+                    "queued (${s.current_conn_name()}/${s.active_db})"
+                }
+
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    v.text("  [✓]", foreground: th.ok.foreground, bold: true)
+                    v.text("Config  ", foreground: th.title.foreground, bold: true)
+                    v.text("${s.connections.len()} connections · ${s.remotes.len()} @remotes", foreground: th.text.foreground)
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    v.text("  [${tun_mark}]", foreground: tun_fg, bold: true)
+                    v.text("Tunnels ", foreground: th.title.foreground, bold: true)
+                    v.text(tun_desc, foreground: tun_fg)
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    v.text("  [${sch_mark}]", foreground: sch_fg, bold: tun_done)
+                    v.text("Schema  ", foreground: th.title.foreground, bold: true)
+                    v.text(sch_desc, foreground: sch_fg)
+                }
+                v.spacer(.Fill, .fixed(1))
+                let conn_names: Vec<str> = []
+                for c in s.connections {
+                    conn_names.push(c.name.clone())
+                }
+                let rem_names: Vec<str> = []
+                for r in s.remotes {
+                    rem_names.push("@${r.name}")
+                }
+                let target_line = if rem_names.is_empty() {
+                    "  Targets: ${std.text.join(conn_names, " · ")}"
+                } else {
+                    "  Targets: ${std.text.join(conn_names, " · ")}   |   ${std.text.join(rem_names, " ")}"
+                }
+                v.text(target_line, width: .Fill, foreground: th.quiet.foreground)
+            }
+
+            v.divider()
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                v.text("  Enter / Esc enter workspace · Ctrl+Q quit", foreground: th.faint.foreground, dim: true)
+                v.spacer(.Fill, .fixed(1))
+                pill(mut v, "boot-skip", "Enter IDE", .DismissBoot, th.accent.foreground, th.raised, true)
+            }
+        }
+    }
+}
+
 priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
+    if s.boot_phase != .Ready {
+        draw_boot_view(s, mut v)
+        return
+    }
     v.col_keyed("root", width: .Fill, height: .Fill, background: th.base, gap: 0) { mut v =>
         draw_header(s, mut v)
         if s.zoom_pane is .Some(zp) {

@@ -444,3 +444,71 @@ test "Dynamic ACP Model (Space a m) and Effort (Space a e) pickers discover, fil
     assert state.ai_effort == "high"
     assert state.ai_effort_label() == "high"
 }
+
+test "Entering view leases tunnels asynchronously with live spinner, transitions to Schema, then Ready IDE" {
+    let cfg = AppConfig.default()
+    cfg.tunnel_command = "my-tunnel-cli"
+    let state = AppState.new_with_storage(
+        sample_conns(),
+        sample_app_remotes(),
+        cfg,
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+    assert state.boot_phase == .OpeningTunnels
+    assert state.pending_reqs.len() == 1
+    assert state.pending_reqs[0] is .LeaseTunnels { .. }
+
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("opening 2 forwards via my-tunnel-cli")
+    assert app.contains("2 connections · 2 @remotes")
+
+    let _ = update(mut state, .BootTick)
+    assert state.boot_tick == 1
+
+    state.pending_reqs.clear()
+    let _ = update(mut state, .TunnelsReady { err: .None })
+    assert state.boot_phase == .LoadingSchema
+    assert state.pending_reqs.len() == 1
+    assert state.pending_reqs[0] is .LoadSchema { .. }
+
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("2 tunnels active via my-tunnel-cli")
+    assert app.contains("connecting to ch-prod/default")
+
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: [], cols: [], err: .None })
+    assert state.boot_phase == .Ready
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("EDITOR NORMAL")
+}
+
+test "Welcome view renders onboarding card when no connections exist and dismisses on Enter" {
+    let state = AppState.new_with_storage(
+        [],
+        [],
+        AppConfig.default(),
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+    assert state.boot_phase == .Welcome
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("No connections configured yet.")
+    assert app.contains("sqldeck --init")
+
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert state.boot_phase == .Ready
+}
