@@ -98,6 +98,7 @@ priv fn dispatch_pending(
             .LoadTableCard { .. } => { let _ = db_sink.try_send(req.clone()) },
             .ProbeAiCatalog { .. } => { let _ = ai_sink.try_send(req.clone()) },
             .AskAi { .. } => { let _ = ai_sink.try_send(req.clone()) },
+            .LeaseExtraTunnels { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CancelQuery { .. } => { let _ = util_sink.try_send(req.clone()) },
             .CopyText { .. } => { let _ = util_sink.try_send(req.clone()) },
             .SaveTab { .. } => { let _ = util_sink.try_send(req.clone()) },
@@ -117,12 +118,12 @@ priv fn run_db_worker(
     while true {
         let req = rx.recv() catch { std.sync.ChannelClosed => break }
         match req {
-            .LeaseTunnels { tunnel_cmd, ids } => {
+            .LeaseTunnels { tunnel_cmd, primary_ids, extra_ids: _ } => {
                 let done = std.sync.Channel.new<Option<str>>(1)
                 let done_sink = done.sink()
                 scope {
                     let t = fork {
-                        let err = lease_tunnels_quiet(tunnel_cmd, ids)
+                        let err = lease_tunnels_quiet(tunnel_cmd, primary_ids)
                         let _ = done_sink.try_send(err)
                     }
                     while true {
@@ -146,21 +147,43 @@ priv fn run_db_worker(
                 std.sync.Channel.release(move done)
             },
             .LoadSchema { conn, database } => {
-                let dbs = list_databases(conn) catch {
-                    e => {
+                // Run all 3 schema queries concurrently (1 RTT instead of 3 sequential RTTs!).
+                let dbs_res: Result<Vec<str>, DbError> = .Ok([])
+                let tbls_res: Result<Vec<TableInfo>, DbError> = .Ok([])
+                let cols_res: Result<Vec<TableColumnEntry>, DbError> = .Ok([])
+                let c1 = conn.clone()
+                let c2 = conn.clone()
+                let c3 = conn.clone()
+                let d2 = database.clone()
+                let d3 = database.clone()
+                scope {
+                    let f_dbs = fork { try { list_databases(c1)? } }
+                    let f_tbls = fork { try { list_tables(c2, d2)? } }
+                    let f_cols = fork { try { list_db_columns(c3, d3)? } }
+                    dbs_res = std.tasks.Task.join_ok(move f_dbs)
+                    tbls_res = std.tasks.Task.join_ok(move f_tbls)
+                    cols_res = std.tasks.Task.join_ok(move f_cols)
+                }
+                let dbs = match dbs_res {
+                    .Ok(xs) => xs,
+                    .Err(e) => {
                         let _ = ui_tx.try_send(.SchemaLoaded { dbs: [], tables: [], cols: [], err: .Some(e.message) })
                         let _ = waker.wake()
                         continue
-                    }
+                    },
                 }
-                let tables = list_tables(conn, database) catch {
-                    e => {
+                let tables = match tbls_res {
+                    .Ok(xs) => xs,
+                    .Err(e) => {
                         let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables: [], cols: [], err: .Some(e.message) })
                         let _ = waker.wake()
                         continue
-                    }
+                    },
                 }
-                let cols = list_db_columns(conn, database) catch { DbError { .. } => [] }
+                let cols = match cols_res {
+                    .Ok(xs) => xs,
+                    .Err(_) => [],
+                }
                 let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables, cols, err: .None })
                 let _ = waker.wake()
             },
@@ -275,6 +298,9 @@ priv fn run_util_worker(
     while true {
         let req = rx.recv() catch { std.sync.ChannelClosed => break }
         match req {
+            .LeaseExtraTunnels { tunnel_cmd, ids } => {
+                let _ = lease_tunnels_quiet(tunnel_cmd, ids)
+            },
             .CancelQuery { conn, query_id } => {
                 let res: Result<(), DbError> = try {
                     cancel_clickhouse_query(conn, query_id)?
@@ -405,15 +431,14 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
 
-        if args.len() >= 5 && args[0] == "--keep-tunnels" {
+        if args.len() >= 4 && args[0] == "--keep-tunnels" {
             let secs = std.num.parse_u64(args[1]) catch { std.Malformed => 600, std.Overflow => 600 }
             let tun_cmd = args[2].clone()
-            let holder = args[3].clone()
             let ids: Vec<str> = []
-            for k in 4..args.len() {
+            for k in 3..args.len() {
                 ids.push(args[k].clone())
             }
-            run_tunnel_keeper(secs, tun_cmd, holder, ids)
+            run_tunnel_keeper(secs, tun_cmd, ids)
             return 0u8
         }
 

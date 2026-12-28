@@ -43,12 +43,55 @@ priv fn sql_tok_style(th: tui.Theme, kind: SqlTokKind) -> tui.Style {
     }
 }
 
-/// Renders a multiline Vim-aware input with SQL syntax highlighting (`highlight_sql`)
+priv fn emit_spans_with_cursor(
+    mut v: tui.View<AppMsg>,
+    toks: Vec<SqlSpan>,
+    cur_start: u32,
+    span_len: u32,
+    cursor_style: tui.Style,
+) {
+    let th = v.theme()
+    let cur_end = cur_start + span_len
+    let cursor_emitted = false
+    for tok in toks {
+        let t_start = tok.off
+        let t_end = tok.off + tok.len
+        if !cursor_emitted && cur_end <= t_start {
+            v.input_span(cur_start, span_len, cursor_style)
+            cursor_emitted = true
+        }
+        if t_end <= cur_start || t_start >= cur_end {
+            v.input_span(t_start, tok.len, sql_tok_style(th, tok.kind))
+        } else {
+            if t_start < cur_start {
+                v.input_span(t_start, cur_start - t_start, sql_tok_style(th, tok.kind))
+            }
+            if !cursor_emitted {
+                v.input_span(cur_start, span_len, cursor_style)
+                cursor_emitted = true
+            }
+            if t_end > cur_end {
+                v.input_span(cur_end, t_end - cur_end, sql_tok_style(th, tok.kind))
+            }
+        }
+    }
+    if !cursor_emitted {
+        v.input_span(cur_start, span_len, cursor_style)
+    }
+}
+
+/// Renders a multiline Vim-aware input with optional auto-wrap / no-wrap mode,
+/// SQL syntax highlighting (`input_span`), dynamic viewport cursor tracking (`scroll_x`/`scroll_y`),
 /// and a guaranteed visible cursor in BOTH NORMAL and INSERT modes.
 priv fn draw_vim_input(
     mut v: tui.View<AppMsg>,
     key: str,
     mut state: tui.TextInputState,
+    mut scroll_x: u32,
+    mut scroll_y: u32,
+    view_w: u16,
+    view_h: u16,
+    wrap_lines: bool,
     focused: bool,
     is_insert: bool,
     highlight_sql: bool,
@@ -80,6 +123,71 @@ priv fn draw_vim_input(
         return
     }
 
+    let cursor_style = if is_insert {
+        tui.Style {
+            foreground: th.ok.foreground,
+            reverse: true,
+            underline: true,
+        }
+    } else {
+        tui.Style {
+            foreground: th.accent.foreground,
+            reverse: true,
+            bold: true,
+        }
+    }
+
+    if wrap_lines {
+        let base_toks = if highlight_sql { tokenize_sql(raw) } else { [] }
+        let wrapped = soft_wrap_display(raw, caret, view_w, focused, base_toks)
+        scroll_x = 0u32
+        if focused {
+            scroll_y = sync_viewport_axis(wrapped.cursor_row.to_u64(), scroll_y, view_h)
+        }
+        v.input_box(
+            key,
+            wrapped.display,
+            width: .Fill,
+            height: height,
+            border: border,
+            border_color: border_color,
+            background: th.sunken,
+            foreground: th.text.foreground,
+            placeholder_color: th.faint.foreground,
+            cursor_col: wrapped.cursor_col,
+            cursor_row: wrapped.cursor_row,
+            scroll_x: 0u32,
+            scroll_y: scroll_y,
+            multiline: true,
+            is_placeholder: false,
+            disabled: !focused,
+        )
+        if focused {
+            if highlight_sql {
+                emit_spans_with_cursor(mut v, wrapped.spans, wrapped.caret_off, wrapped.caret_len, cursor_style)
+            } else {
+                v.input_span(wrapped.caret_off, wrapped.caret_len, cursor_style)
+            }
+        } else if highlight_sql {
+            for tok in wrapped.spans {
+                v.input_span(tok.off, tok.len, sql_tok_style(th, tok.kind))
+            }
+        }
+        return
+    }
+
+    // No-wrap mode: dynamic horizontal + vertical viewport scrolling following cursor.
+    if focused {
+        let (ls, le) = vim_line_bounds(raw, caret)
+        let line_len = le - ls
+        if line_len < view_w.to_u64() {
+            scroll_x = 0u32
+        } else {
+            scroll_x = sync_viewport_axis(ccol, scroll_x, view_w)
+        }
+        scroll_y = sync_viewport_axis(crow, scroll_y, view_h)
+    }
+
     if !focused {
         v.input_box(
             key,
@@ -91,6 +199,8 @@ priv fn draw_vim_input(
             background: th.sunken,
             foreground: th.text.foreground,
             placeholder_color: th.faint.foreground,
+            scroll_x: scroll_x,
+            scroll_y: scroll_y,
             multiline: true,
             is_placeholder: false,
             disabled: true,
@@ -119,7 +229,6 @@ priv fn draw_vim_input(
         let dec = std.text.decode_char(display, clamped)
         if dec.len > 0 { dec.len } else { 1 }
     }
-    let scroll_y = if crow >= 7 { (crow - 6).to_u32() } else { 0u32 }
 
     v.input_box(
         key,
@@ -133,55 +242,16 @@ priv fn draw_vim_input(
         placeholder_color: th.faint.foreground,
         cursor_col: ccol.to_u32(),
         cursor_row: crow.to_u32(),
+        scroll_x: scroll_x,
         scroll_y: scroll_y,
         multiline: true,
         is_placeholder: false,
         disabled: false,
     )
-    let cursor_style = if is_insert {
-        tui.Style {
-            foreground: th.ok.foreground,
-            reverse: true,
-            underline: true,
-        }
-    } else {
-        tui.Style {
-            foreground: th.accent.foreground,
-            reverse: true,
-            bold: true,
-        }
-    }
     let cur_start = clamped.to_u32()
-    let cur_end = cur_start + span_len.to_u32()
     if highlight_sql {
         let toks = tokenize_sql(display)
-        let cursor_emitted = false
-        for tok in toks {
-            let t_start = tok.off
-            let t_end = tok.off + tok.len
-            if !cursor_emitted && cur_end <= t_start {
-                v.input_span(cur_start, span_len.to_u32(), cursor_style)
-                cursor_emitted = true
-            }
-            if t_end <= cur_start || t_start >= cur_end {
-                v.input_span(t_start, tok.len, sql_tok_style(th, tok.kind))
-            } else {
-                // Split token around cursor so spans stay ordered and cursor always wins!
-                if t_start < cur_start {
-                    v.input_span(t_start, cur_start - t_start, sql_tok_style(th, tok.kind))
-                }
-                if !cursor_emitted {
-                    v.input_span(cur_start, span_len.to_u32(), cursor_style)
-                    cursor_emitted = true
-                }
-                if t_end > cur_end {
-                    v.input_span(cur_end, t_end - cur_end, sql_tok_style(th, tok.kind))
-                }
-            }
-        }
-        if !cursor_emitted {
-            v.input_span(cur_start, span_len.to_u32(), cursor_style)
-        }
+        emit_spans_with_cursor(mut v, toks, cur_start, span_len.to_u32(), cursor_style)
     } else {
         v.input_span(cur_start, span_len.to_u32(), cursor_style)
     }
@@ -295,10 +365,29 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
     }
 }
 
+priv fn editor_inner_dims(s: AppState, term_w: u16, term_h: u16, full_pane: bool) -> (u16, u16) {
+    let pane_w_i: i32 = if full_pane {
+        term_w.to_i32()
+    } else {
+        let left_w: i32 = if s.show_schema { s.schema_width.to_i32() } else { 0 }
+        let right_w: i32 = if s.show_ai { s.ai_width.to_i32() } else { 0 }
+        term_w.to_i32() - left_w - right_w
+    }
+    let inner_w = if pane_w_i > 8 { (pane_w_i - 4).to_u16() } else { 4u16 }
+    let pane_h_i: i32 = if full_pane {
+        term_h.to_i32() - 2
+    } else {
+        s.editor_height.to_i32()
+    }
+    let inner_h = if pane_h_i > 6 { (pane_h_i - 5).to_u16() } else { 1u16 }
+    (inner_w, inner_h)
+}
+
 priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool) {
     let th = v.theme()
     let focused = s.focus == .Editor
     let (ccol, crow) = s.editor.cursor_coords()
+    let (ed_w, ed_h) = editor_inner_dims(s, v.width(), v.height(), full_height)
     let h: tui.Sizing = if full_height { .Fill } else { .fixed(s.editor_height) }
     v.col_keyed(
         "pane-editor",
@@ -359,6 +448,10 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
                     foreground: th.ok.foreground,
                     bold: true,
                 )
+            } else {
+                let wrap_lbl = if s.editor_wrap { "Wrap[ql]" } else { "NoWrap[ql]" }
+                let wrap_fg = if s.editor_wrap { th.accent.foreground } else { th.warn.foreground }
+                pill(mut v, "btn-wrap", wrap_lbl, .ToggleEditorWrap, wrap_fg, th.sunken, false)
             }
         }
         v.divider()
@@ -366,6 +459,11 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
             mut v,
             "sql-input",
             mut s.editor,
+            mut s.editor_scroll_x,
+            mut s.editor_scroll_y,
+            ed_w,
+            ed_h,
+            s.editor_wrap,
             focused,
             s.editor_insert,
             true,
@@ -665,10 +763,17 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             let ask_lbl = if s.ai_running { "..." } else { "Ask ^↵" }
             pill(mut v, "btn-ask-ai", ask_lbl, .AskAi, th.accent.foreground, th.raised, true)
         }
+        let ai_pane_w = if full_width { v.width().to_i32() } else { s.ai_width.to_i32() }
+        let ai_in_w = if ai_pane_w > 10 { (ai_pane_w - 6).to_u16() } else { 6u16 }
         draw_vim_input(
             mut v,
             "ai-input",
             mut s.ai_input,
+            mut s.ai_input_scroll_x,
+            mut s.ai_input_scroll_y,
+            ai_in_w,
+            3u16,
+            true,
             in_focused,
             s.ai_insert,
             false,
@@ -745,6 +850,7 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
                 v.text("e  EXPLAIN indexes=1", foreground: th.text.foreground)
                 v.text("c  Clear editor", foreground: th.text.foreground)
                 v.text("w  Toggle RO / RW", foreground: th.text.foreground)
+                v.text("l  Toggle line wrap / no-wrap", foreground: th.text.foreground)
             },
             .Tab => {
                 v.text("LEADER <Space> b (Tabs)", foreground: th.accent.foreground, bold: true)

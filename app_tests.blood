@@ -476,8 +476,9 @@ test "Entering view leases tunnels asynchronously with live spinner, transitions
     state.pending_reqs.clear()
     let _ = update(mut state, .TunnelsReady { err: .None })
     assert state.boot_phase == .LoadingSchema
-    assert state.pending_reqs.len() == 1
+    assert state.pending_reqs.len() == 2
     assert state.pending_reqs[0] is .LoadSchema { .. }
+    assert state.pending_reqs[1] is .LeaseExtraTunnels { .. }
 
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
     assert app.contains("2 tunnels active via my-tunnel-cli")
@@ -536,4 +537,42 @@ test "Editor NORMAL handles e/w/b, f<Space> without triggering leader, and de/ci
     let _ = handle_event(mut state, key(100u32, 0u8), b"")
     let _ = handle_event(mut state, key(101u32, 0u8), b"")
     assert state.editor.text() == "SELECT user_id  'demo_tbl'"
+}
+
+test "Editor toggles auto-wrap / no-wrap (Space q l) and dynamically scrolls cursor into resized windows" {
+    let state = mk_state()
+    assert state.editor_wrap
+    let long_sql = "SELECT col_one, col_two, col_three, col_four, col_five, col_six, col_seven, col_eight, tail_marker FROM events"
+    state.editor.set_text(long_sql)
+    // Move cursor to end of line (`$`)
+    let _ = handle_event(mut state, key(36u32, 0u8), b"")
+
+    let app = tui.TestApp.new<AppMsg>(120u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Wrap[ql]")
+    assert state.editor_scroll_x == 0u32
+    assert app.contains("tail_marker")
+
+    // Toggle to No-Wrap via Space q l -> horizontal scroll follows cursor to show tail_marker!
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(113u32, 0u8), b"")
+    let _ = handle_event(mut state, key(108u32, 0u8), b"")
+    assert !state.editor_wrap
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("NoWrap[ql]")
+    assert state.editor_scroll_x > 0u32
+    assert app.contains("tail_marker")
+    let sx_wide = state.editor_scroll_x
+
+    // Shrink terminal width dynamically -> scroll_x increases further so cursor (at `events`) stays inside window!
+    app.resize(96u16, 30u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.editor_scroll_x > sx_wide
+    assert app.contains("FROM events")
+
+    // Move back to start (`0`) -> scroll_x returns to 0 and shows SELECT!
+    let _ = handle_event(mut state, key(48u32, 0u8), b"")
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.editor_scroll_x == 0u32
+    assert app.contains("SELECT")
 }

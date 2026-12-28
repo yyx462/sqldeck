@@ -40,7 +40,7 @@ pub enum ResultVisual {
 @derive(std.Eq)
 pub enum WorkerReq {
     // DB worker lane
-    LeaseTunnels { tunnel_cmd: str, ids: Vec<str> },
+    LeaseTunnels { tunnel_cmd: str, primary_ids: Vec<str>, extra_ids: Vec<str> },
     LoadSchema { conn: Connection, database: str },
     ExecSql { conn: Connection, database: str, sql: str, readonly: bool, query_id: str, remotes: Vec<RemoteTarget> },
     ExplainSql { conn: Connection, database: str, sql: str, remotes: Vec<RemoteTarget> },
@@ -49,6 +49,7 @@ pub enum WorkerReq {
     ProbeAiCatalog { cwd: str, acp_command: str },
     AskAi { cwd: str, acp_command: str, model: str, effort: str, prompt: str },
     // Fast utility worker lane (never blocked by slow SQL or AI)
+    LeaseExtraTunnels { tunnel_cmd: str, ids: Vec<str> },
     CancelQuery { conn: Connection, query_id: str },
     CopyText { text: str, label: str },
     SaveTab { dir: str, idx: u64, sql: str },
@@ -89,6 +90,7 @@ pub enum AppMsg {
     ResizePane { dx: i16, dy: i16 },
     ToggleTheme,
     ToggleReadonly,
+    ToggleEditorWrap,
     OpenAiModelPicker,
     OpenAiEffortPicker,
     SelectAiModel { model: str },
@@ -182,6 +184,9 @@ pub struct AppState {
     pub active_tab: u64,
     pub editor: tui.TextInputState,
     pub editor_insert: bool,
+    pub editor_wrap: bool,
+    pub editor_scroll_x: u32,
+    pub editor_scroll_y: u32,
     pub vim: VimState,
     pub ac_candidates: Vec<str>,
     pub ac_selected: u64,
@@ -212,6 +217,8 @@ pub struct AppState {
 
     pub ai_input: tui.TextInputState,
     pub ai_insert: bool,
+    pub ai_input_scroll_x: u32,
+    pub ai_input_scroll_y: u32,
     pub ai_answer: str,
     pub ai_thought: str,
     pub ai_status: str,
@@ -389,7 +396,22 @@ pub fn AppState.new_with_storage(
         boot_phase = .Welcome
     } else if !tun_cmd.is_empty() && !tun_ids.is_empty() {
         boot_phase = .OpeningTunnels
-        pending.push(.LeaseTunnels { tunnel_cmd: tun_cmd.clone(), ids: tun_ids })
+        // Lease the active connection's tunnel first for fastest connect; open others in background.
+        let primary_ids: Vec<str> = []
+        let extra_ids: Vec<str> = []
+        let first_id = connections[0].id.clone()
+        for tid in tun_ids {
+            if tid == first_id {
+                primary_ids.push(tid.clone())
+            } else {
+                extra_ids.push(tid.clone())
+            }
+        }
+        if primary_ids.is_empty() {
+            primary_ids = extra_ids
+            extra_ids = []
+        }
+        pending.push(.LeaseTunnels { tunnel_cmd: tun_cmd.clone(), primary_ids, extra_ids })
     } else {
         pending.push(.LoadSchema { conn: connections[0].clone(), database: active_db.clone() })
         schema_loading = true
@@ -454,6 +476,9 @@ pub fn AppState.new_with_storage(
         active_tab: 0,
         editor,
         editor_insert: false,
+        editor_wrap: true,
+        editor_scroll_x: 0u32,
+        editor_scroll_y: 0u32,
         vim: VimState.new(),
         ac_candidates: [],
         ac_selected: 0,
@@ -482,6 +507,8 @@ pub fn AppState.new_with_storage(
         readonly: true,
         ai_input,
         ai_insert: false,
+        ai_input_scroll_x: 0u32,
+        ai_input_scroll_y: 0u32,
         ai_answer: "",
         ai_thought: "",
         ai_status: "Ready (${app_cfg.acp_command})",
@@ -1477,6 +1504,14 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             set_toast(mut s, "Query mode: ${mode}", false)
             .Redraw
         },
+        .ToggleEditorWrap => {
+            s.editor_wrap = !s.editor_wrap
+            s.editor_scroll_x = 0u32
+            s.editor_scroll_y = 0u32
+            let mode = if s.editor_wrap { "auto-wrap" } else { "no-wrap (horizontal scroll)" }
+            set_toast(mut s, "Editor line wrap: ${mode}", false)
+            .Redraw
+        },
         .OpenAiModelPicker => {
             close_all_modals(mut s)
             s.show_ai_model_picker = true
@@ -1718,6 +1753,22 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 s.boot_phase = .LoadingSchema
             }
             queue_load_schema(mut s)
+            // Warm up any secondary tunneled connections in background while user works.
+            if !s.boot_tunnel_cmd.is_empty() && s.connections.len() > 1 {
+                let first_id = s.connections[0].id.clone()
+                let extras: Vec<str> = []
+                for c in s.connections {
+                    if c.has_tunnel && c.id != first_id {
+                        extras.push(c.id.clone())
+                    }
+                }
+                if !extras.is_empty() {
+                    s.pending_reqs.push(.LeaseExtraTunnels {
+                        tunnel_cmd: s.boot_tunnel_cmd.clone(),
+                        ids: extras,
+                    })
+                }
+            }
             .Redraw
         },
         .DismissBoot => {
@@ -2148,6 +2199,8 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
                 update(mut s, .ClearEditor)
             } else if code == 119u32 {
                 update(mut s, .ToggleReadonly)
+            } else if code == 108u32 {
+                update(mut s, .ToggleEditorWrap)
             } else {
                 .Redraw
             }

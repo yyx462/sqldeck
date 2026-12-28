@@ -140,3 +140,24 @@ test "Vim operators & text objects: dw, de, cw, ciw, ci', ci(, dd (atomic undo),
     let _ = run_normal_keys(mut in4, mut v4, "rx")
     assert in4.text() == "SELECT (x + b) FROM t"
 }
+
+test "sync_viewport_axis and soft_wrap_display keep cursor in dynamic viewports and split SQL spans cleanly" {
+    // Dynamic horizontal scroll tracking as cursor moves right, left, and viewport shrinks
+    let sc = sync_viewport_axis(5, 0u32, 20u16)
+    assert sc == 0u32
+    sc = sync_viewport_axis(25, sc, 20u16)
+    assert sc == 6u32 // 25 in [6..25]
+    sc = sync_viewport_axis(25, sc, 10u16) // viewport shrank to 10 cols!
+    assert sc == 16u32 // 25 in [16..25]
+    sc = sync_viewport_axis(10, sc, 10u16) // cursor moved left
+    assert sc == 10u32
+
+    // Soft-wrap projects long SQL onto wrapped rows with accurate cursor + syntax spans
+    let long_sql = "SELECT very_long_column_alpha, very_long_column_beta FROM events"
+    let toks = tokenize_sql(long_sql)
+    let w = soft_wrap_display(long_sql, 53, 20u16, true, toks) // caret on 'F' of FROM
+    assert w.display.contains("\n")
+    assert w.cursor_row >= 2u32
+    assert w.cursor_col < 20u32
+    assert w.spans.len() >= 2
+}

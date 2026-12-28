@@ -145,7 +145,7 @@ sqldeck --version
 - **Leader `<Space>`:**
   - `Space d`: `d` focus · `t` toggle · `b` DB picker · `i` Table Card · `/` grep tables
   - `Space a`: `a` prompt · `o` output · `t` toggle · `m` **ACP Model picker** · `e` **ACP Effort picker** · `r` local presets · `p` apply SQL · `s` ask about selection · `v` EXPLAIN AI SQL · `n` new
-  - `Space q`: `r` run · `e` `EXPLAIN indexes = 1` · `c` clear · `w` RO/RW toggle
+  - `Space q`: `r` run · `e` `EXPLAIN indexes = 1` · `c` clear · `w` RO/RW toggle · `l` toggle editor auto-wrap / no-wrap
   - `Space c`: `r` (or `Space @`) **Remotes picker** (`Enter` insert `@conn.`, `Tab` discover remote tables) · `h` (or `Space o`) recent `conn/db` picker · `1..9` switch connection
   - `Space b`: `n` new autosaved tab · `x` close · `1..9` switch
   - `Space y`: `c` cell · `r` row · `t` TSV · `f` export CSV · `a` AI · `s` SQL

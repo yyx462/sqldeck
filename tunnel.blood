@@ -111,6 +111,8 @@ priv fn has_active_idle_keeper(tunnel_cmd: str, ids: Vec<str>) -> bool needs { s
 }
 
 /// Hands tunnel leases to a detached pure-Blood idle keeper (or releases immediately when keep == 0).
+/// The detached keeper process itself acquires the `sqldeck-idle.<keeper_pid>` lease so the tunnel manager
+/// tracks the live keeper PID instead of the exiting TUI parent PID.
 pub fn hand_over_tunnels(
     tunnel_cmd: str,
     ids: Vec<str>,
@@ -128,6 +130,46 @@ pub fn hand_over_tunnels(
         release_tunnels(tunnel_cmd, ids, "sqldeck")
         return
     }
+    let cmd = std.sys.command("sqldeck")
+    cmd.args.push("--keep-tunnels")
+    cmd.args.push("${keep_secs}")
+    cmd.args.push(tunnel_cmd.trim())
+    for id in ids {
+        cmd.args.push(id.clone())
+    }
+    let spawned = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => {
+            release_tunnels(tunnel_cmd, ids, "sqldeck")
+            return
+        }
+    }
+    // Wait up to 2s for the keeper to acquire its own live-PID lease and emit "READY\n" before detaching.
+    let rx = std.bytes.Bytes.with_capacity(64)
+    let deadline = std.perf.now_ns() + 2_000_000_000
+    while std.perf.now_ns() < deadline {
+        let _ = spawned.read_stdout_within(mut rx, 200_000_000) catch { std.sys.IoError { .. } => break }
+        let s = std.text.from_utf8_slice(rx.view_of()) catch { std.Malformed => "WAIT" }
+        if s.contains("READY") {
+            break
+        }
+    }
+    match std.sys.IoChild.detach(move spawned) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child, error: _ }) => {
+            std.sys.IoChild.abort(move child)
+        },
+    }
+    release_tunnels(tunnel_cmd, ids, "sqldeck")
+}
+
+/// Runs as the detached pure-Blood idle keeper: acquires a lease bound to its own PID,
+/// signals `"READY\n"`, and holds the tunnel warm for `keep_secs`.
+pub fn run_tunnel_keeper(
+    keep_secs: u64,
+    tunnel_cmd: str,
+    ids: Vec<str>,
+) needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    touch_tunnel_clock()
     let holder = "sqldeck-idle.${std.os.current_pid()}"
     let up_args: Vec<str> = []
     up_args.push("up")
@@ -136,43 +178,15 @@ pub fn hand_over_tunnels(
     }
     up_args.push("--holder")
     up_args.push(holder.clone())
-    if run_tunnel_cli(tunnel_cmd, up_args) is .Err(_) {
-        release_tunnels(tunnel_cmd, ids, "sqldeck")
-        return
+    let ok = run_tunnel_cli(tunnel_cmd, up_args).is_ok()
+    let sig_res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(if ok { "READY\n" } else { "ERR\n" })?
     }
-    let cmd = std.sys.command("sqldeck")
-    cmd.args.push("--keep-tunnels")
-    cmd.args.push("${keep_secs}")
-    cmd.args.push(tunnel_cmd.trim())
-    cmd.args.push(holder.clone())
-    for id in ids {
-        cmd.args.push(id.clone())
-    }
-    let spawned = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-        std.sys.IoError { .. } => {
-            release_tunnels(tunnel_cmd, ids, holder)
-            release_tunnels(tunnel_cmd, ids, "sqldeck")
+    if !ok || sig_res is .Err(_) {
+        if !ok {
             return
         }
     }
-    match std.sys.IoChild.detach(move spawned) {
-        .Ok(_) => (),
-        .Err(std.sys.IoDetachError { child, error: _ }) => {
-            std.sys.IoChild.abort(move child)
-            release_tunnels(tunnel_cmd, ids, holder)
-        },
-    }
-    release_tunnels(tunnel_cmd, ids, "sqldeck")
-}
-
-/// Runs as the detached pure-Blood idle keeper until `keep_secs` elapse.
-pub fn run_tunnel_keeper(
-    keep_secs: u64,
-    tunnel_cmd: str,
-    holder: str,
-    ids: Vec<str>,
-) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
-    touch_tunnel_clock()
     let elapsed: u64 = 0
     while elapsed < keep_secs {
         let step: u64 = if keep_secs - elapsed > 5 { 5 } else { keep_secs - elapsed }
