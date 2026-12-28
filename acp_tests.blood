@@ -1,0 +1,86 @@
+namespace sqldeck
+
+test "parse_acp_line decodes chunks, permissions, sessionId, and dynamic configOptions catalog" {
+    let msg_line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"SELECT 1\"}}}}"
+    assert parse_acp_line(msg_line) == .TextChunk { text: "SELECT 1" }
+
+    let thought_line = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"checking schema\"}}}}"
+    assert parse_acp_line(thought_line) == .ThoughtChunk { text: "checking schema" }
+
+    let perm_line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"kind\":\"read\",\"title\":\"sql\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"opt-1\"},{\"kind\":\"reject\",\"optionId\":\"opt-2\"}]}}"
+    assert parse_acp_line(perm_line) == .PermissionReq {
+        id_json: "9",
+        kind: "read",
+        allow_option_id: .Some("opt-1"),
+        reject_option_id: .Some("opt-2"),
+    }
+
+    let resp_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ses_123\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"acme/fast-1\",\"options\":[{\"value\":\"acme/fast-1\",\"name\":\"Fast 1\"},{\"value\":\"acme/pro-2\",\"name\":\"Pro 2\"}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"currentValue\":\"default\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]}]}}"
+    let ev = parse_acp_line(resp_line)
+    if ev is .Response { id, session_id, catalog, error } {
+        assert id == 2
+        assert session_id == .Some("ses_123")
+        assert error == .None
+        assert catalog is .Some(cat)
+            && cat.default_model == "acme/fast-1"
+            && cat.default_effort == "default"
+            && cat.models.len() == 2
+            && cat.models[1].value == "acme/pro-2"
+            && cat.efforts.len() == 2
+            && cat.efforts[0].value == "low"
+    } else {
+        assert false
+    }
+}
+
+test "parse_acp_command and short_model_label handle custom ACP agents cleanly" {
+    let (p1, a1) = parse_acp_command("opencode acp")
+    assert p1 == "opencode" && a1.len() == 1 && a1[0] == "acp"
+    let (p2, a2) = parse_acp_command("my-acp-agent --stdio --quiet")
+    assert p2 == "my-acp-agent" && a2.len() == 2 && a2[1] == "--quiet"
+
+    assert short_model_label("") == "auto"
+    assert short_model_label("provider/claude-sonnet-4") == "claude-sonnet-4"
+    assert short_model_label("gpt-4o") == "gpt-4o"
+}
+
+test "extract_sql_block finds the final fenced sql query" {
+    let md = """
+Try this query:
+```sql
+SELECT count()
+FROM default.events
+```
+Check the row count.
+"""
+    assert extract_sql_block(md) == .Some("SELECT count()\nFROM default.events")
+    assert extract_sql_block("No SQL here") == .None
+}
+
+test "build_copilot_prompt includes safe cross-connection remote syntax without secrets" {
+    let remotes: Vec<RemoteTarget> = []
+    remotes.push(RemoteTarget {
+        id: "mysql-app",
+        name: "mysql-app",
+        kind: "mysql",
+        remote_host: "10.0.0.20",
+        remote_port: 3306u16,
+        user: "my_user",
+        password: "TopSecretPassword",
+        database: "",
+    })
+    let prompt = build_copilot_prompt(CopilotContext {
+        conn_name: "ch-prod",
+        database: "default",
+        editor_sql: "SELECT 1",
+        schema_hint: "",
+        remotes_hint: format_remotes_for_ai(remotes),
+        last_error: "",
+        question: "join with mysql users",
+    })
+    assert prompt.contains("@mysql-app (mysql)")
+    assert prompt.contains("@<conn>.<db>.<table>")
+    assert !prompt.contains("TopSecretPassword")
+    assert !prompt.contains("my_user")
+    assert !prompt.contains("10.0.0.20")
+}

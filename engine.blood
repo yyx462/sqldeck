@@ -1,0 +1,501 @@
+namespace sqldeck
+
+@derive(std.Eq)
+pub struct ColumnMeta {
+    pub name: str,
+    pub col_type: str,
+}
+
+@derive(std.Eq)
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<str>>,
+    pub elapsed_ms: u64,
+    pub rows_read: u64,
+    pub summary: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DbError {
+    pub message: str,
+    pub status: u16,
+}
+
+@derive(std.Eq)
+pub struct TableInfo {
+    pub database: str,
+    pub name: str,
+    pub engine: str,
+    pub total_rows: u64,
+}
+
+@derive(std.Eq)
+pub struct TableColumnEntry {
+    pub table: str,
+    pub name: str,
+    pub col_type: str,
+}
+
+@derive(std.Eq)
+pub struct TableCardCol {
+    pub name: str,
+    pub col_type: str,
+    pub default_expr: str,
+    pub comment: str,
+}
+
+@derive(std.Eq)
+pub struct TableCard {
+    pub database: str,
+    pub name: str,
+    pub engine: str,
+    pub partition_key: str,
+    pub sorting_key: str,
+    pub total_rows: u64,
+    pub total_bytes: u64,
+    pub ddl: str,
+    pub columns: Vec<TableCardCol>,
+    pub sample: Option<QueryResult>,
+}
+
+pub const DEFAULT_MAX_RESULT_ROWS: u64 = 50_000
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// Returns true if `sql` appears to specify its own trailing `FORMAT <name>` clause.
+pub fn has_explicit_format(sql: str) -> bool {
+    let n = sql.len()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if b == 39u8 && !in_double {
+            in_single = !in_single
+            i += 1
+            continue
+        }
+        if b == 34u8 && !in_single {
+            in_double = !in_double
+            i += 1
+            continue
+        }
+        if !in_single && !in_double && i + 6 <= n {
+            let prev_ok = i == 0 || !is_ident_byte(sql.byte(i - 1))
+            let next_ok = i + 6 == n || !is_ident_byte(sql.byte(i + 6))
+            if prev_ok && next_ok
+                && ascii_upper_byte(sql.byte(i)) == 70u8
+                && ascii_upper_byte(sql.byte(i + 1)) == 79u8
+                && ascii_upper_byte(sql.byte(i + 2)) == 82u8
+                && ascii_upper_byte(sql.byte(i + 3)) == 77u8
+                && ascii_upper_byte(sql.byte(i + 4)) == 65u8
+                && ascii_upper_byte(sql.byte(i + 5)) == 84u8 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 65u8 + (v - 10u8) }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ident_byte(b) || b == 45u8 || b == 46u8 || b == 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn escape_sql_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 39u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn escape_ident(s: str) -> str {
+    let escaped = s.replace("`", "``")
+    "`${escaped}`"
+}
+
+@derive(std.Eq)
+pub struct ClickHouseUrlOpts {
+    pub readonly: bool = true,
+    pub use_json_compact: bool = true,
+    pub query_id: str = "",
+    pub max_result_rows: u64 = 0,
+}
+
+pub fn build_clickhouse_url(conn: Connection, database: str, opts: ClickHouseUrlOpts) -> str {
+    let db = if database.is_empty() { conn.database.clone() } else { database.clone() }
+    let scheme = if conn.use_tls { "https" } else { "http" }
+    let out = "${scheme}://${conn.host}:${conn.port}/?database=${url_encode(db)}"
+    if opts.use_json_compact {
+        out.push("&default_format=JSONCompact")
+    }
+    if opts.readonly {
+        out.push("&readonly=1")
+    }
+    if !opts.query_id.is_empty() {
+        out.push("&query_id=${url_encode(opts.query_id)}")
+    }
+    if opts.max_result_rows > 0 {
+        out.push("&max_result_rows=${opts.max_result_rows}&result_overflow_mode=break")
+    }
+    out
+}
+
+priv fn format_json_cell(v: std.json.Value) -> str {
+    if v.is_null() {
+        "NULL"
+    } else if v.as_str() is .Some(s) {
+        s
+    } else {
+        v.encode()
+    }
+}
+
+/// Parses ClickHouse `JSONCompact` response body into a `QueryResult`.
+pub fn parse_json_compact(body: str, elapsed_ms: u64) -> QueryResult fails { DbError } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return QueryResult {
+            columns: [],
+            rows: [],
+            elapsed_ms,
+            rows_read: 0,
+            summary: "OK (0 rows)",
+        }
+    }
+    let root = std.json.Value.parse(trimmed) catch {
+        e => fail DbError { message: "JSON parse error: ${e}", status: 200u16 }
+    }
+    let columns: Vec<ColumnMeta> = []
+    if root.get_view("meta") is .Some(meta_val) {
+        let n = meta_val.len()
+        let i: u64 = 0
+        while i < n {
+            if meta_val.at_view(i) is .Some(col_obj) {
+                let cname = if col_obj.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                let ctype = if col_obj.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                columns.push(ColumnMeta { name: cname, col_type: ctype })
+            }
+            i += 1
+        }
+    }
+    let rows: Vec<Vec<str>> = []
+    if root.get_view("data") is .Some(data_val) {
+        let n = data_val.len()
+        let r: u64 = 0
+        while r < n {
+            let row_cells: Vec<str> = []
+            if data_val.at_view(r) is .Some(row_val) {
+                let cols = row_val.len()
+                let c: u64 = 0
+                while c < cols {
+                    if row_val.at_view(c) is .Some(cell_val) {
+                        row_cells.push(format_json_cell(cell_val))
+                    } else {
+                        row_cells.push("")
+                    }
+                    c += 1
+                }
+            }
+            rows.push(move row_cells)
+            r += 1
+        }
+    }
+    let rows_read: u64 = 0
+    if root.get_view("statistics") is .Some(stats) {
+        if stats.get_view("rows_read") is .Some(rr) {
+            rows_read = rr.as_u64() ?? 0
+        }
+    }
+    let rc = rows.len()
+    let summary = if rc >= DEFAULT_MAX_RESULT_ROWS {
+        "${rc}+ rows capped (${elapsed_ms} ms)"
+    } else {
+        "${rc} rows (${elapsed_ms} ms)"
+    }
+    QueryResult {
+        columns,
+        rows,
+        elapsed_ms,
+        rows_read,
+        summary,
+    }
+}
+
+priv fn raw_text_result(body: str, elapsed_ms: u64) -> QueryResult {
+    let rows: Vec<Vec<str>> = []
+    for line in body.lines() {
+        let row: Vec<str> = []
+        row.push(line.clone())
+        rows.push(move row)
+    }
+    let cols: Vec<ColumnMeta> = []
+    cols.push(ColumnMeta { name: "output", col_type: "String" })
+    let rc = rows.len()
+    QueryResult {
+        columns: cols,
+        rows,
+        elapsed_ms,
+        rows_read: rc,
+        summary: "${rc} lines (${elapsed_ms} ms)",
+    }
+}
+
+pub fn execute_clickhouse_with_opts(
+    conn: Connection,
+    database: str,
+    sql: str,
+    opts: ClickHouseUrlOpts,
+) -> QueryResult needs { http.Client } fails { DbError } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail DbError { message: "Empty query", status: 0u16 }
+    }
+    let use_json = opts.use_json_compact && !has_explicit_format(trimmed)
+    let url = build_clickhouse_url(conn, database, ClickHouseUrlOpts {
+        readonly: opts.readonly,
+        use_json_compact: use_json,
+        query_id: opts.query_id.clone(),
+        max_result_rows: if use_json { opts.max_result_rows } else { 0 },
+    })
+    let req = http.ClientRequest.post(url)
+        .with_text_body(trimmed)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
+    if !conn.user.is_empty() {
+        req = req.with_header("X-ClickHouse-User", conn.user) catch {
+            _ => fail DbError { message: "Invalid X-ClickHouse-User header", status: 0u16 }
+        }
+    }
+    if !conn.password.is_empty() {
+        req = req.with_header("X-ClickHouse-Key", conn.password) catch {
+            _ => fail DbError { message: "Invalid X-ClickHouse-Key header", status: 0u16 }
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let resp = http.Client.execute(req) catch {
+        err => fail DbError { message: err.describe(), status: err.status() ?? 0u16 }
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let body_str = std.text.from_utf8(resp.body) catch {
+        std.Malformed => fail DbError { message: "Response body is not valid UTF-8", status: resp.status }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = body_str.trim()
+        if msg.contains("QUERY_WAS_CANCELLED") || msg.contains("Code: 394") {
+            fail DbError { message: "Query cancelled (394)", status: resp.status }
+        }
+        let final_msg = if msg.is_empty() { "HTTP ${resp.status}" } else { msg }
+        fail DbError { message: final_msg, status: resp.status }
+    }
+    if use_json {
+        parse_json_compact(body_str, elapsed_ms)?
+    } else {
+        raw_text_result(body_str, elapsed_ms)
+    }
+}
+
+/// Executes a SQL statement over ClickHouse's HTTP interface (8123) with a safe row cap.
+pub fn execute_clickhouse(
+    conn: Connection,
+    database: str,
+    sql: str,
+    readonly: bool,
+) -> QueryResult needs { http.Client } fails { DbError } {
+    execute_clickhouse_with_opts(
+        conn,
+        database,
+        sql,
+        ClickHouseUrlOpts {
+            readonly,
+            use_json_compact: true,
+            query_id: "",
+            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+        },
+    )?
+}
+
+/// Issues an async `KILL QUERY` for an in-flight `query_id`. Never waits for SYNC.
+pub fn cancel_clickhouse_query(conn: Connection, query_id: str) needs { http.Client } fails { DbError } {
+    if query_id.is_empty() {
+        return
+    }
+    let q = "KILL QUERY WHERE query_id = '${escape_sql_str(query_id)}' ASYNC"
+    let _ = execute_clickhouse_with_opts(
+        conn,
+        conn.database,
+        q,
+        ClickHouseUrlOpts { readonly: false, use_json_compact: false, query_id: "", max_result_rows: 0 },
+    )?
+}
+
+/// Runs `EXPLAIN indexes = 1` on `sql` and returns the formatted ClickHouse plan text.
+pub fn explain_clickhouse_with_readonly(
+    conn: Connection,
+    database: str,
+    sql: str,
+    readonly: bool,
+) -> str needs { http.Client } fails { DbError } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail DbError { message: "Empty query to explain", status: 0u16 }
+    }
+    let q = "EXPLAIN indexes = 1 ${trimmed}"
+    let res = execute_clickhouse_with_opts(
+        conn,
+        database,
+        q,
+        ClickHouseUrlOpts { readonly, use_json_compact: true, query_id: "", max_result_rows: 1000 },
+    )?
+    let lines: Vec<str> = []
+    for row in res.rows {
+        if row.len() > 0 {
+            lines.push(row[0].clone())
+        }
+    }
+    if lines.is_empty() {
+        "(empty EXPLAIN output)"
+    } else {
+        std.text.join(lines, "\n")
+    }
+}
+
+pub fn list_databases(conn: Connection) -> Vec<str> needs { http.Client } fails { DbError } {
+    let res = execute_clickhouse(conn, conn.database, "SELECT name FROM system.databases ORDER BY name", true)?
+    let dbs: Vec<str> = []
+    for row in res.rows {
+        if row.len() > 0 {
+            dbs.push(row[0].clone())
+        }
+    }
+    dbs
+}
+
+pub fn list_tables(conn: Connection, database: str) -> Vec<TableInfo> needs { http.Client } fails { DbError } {
+    let q = "SELECT database, name, engine, coalesce(total_rows, 0) FROM system.tables WHERE database = '${escape_sql_str(database)}' ORDER BY name LIMIT 500"
+    let res = execute_clickhouse(conn, database, q, true)?
+    let out: Vec<TableInfo> = []
+    for row in res.rows {
+        if row.len() >= 4 {
+            let total_rows = std.num.parse_u64(row[3]) catch { std.Malformed => 0, std.Overflow => 0 }
+            out.push(TableInfo {
+                database: row[0].clone(),
+                name: row[1].clone(),
+                engine: row[2].clone(),
+                total_rows,
+            })
+        }
+    }
+    out
+}
+
+/// Prefetches all columns in `database` in one query for instant autocomplete and AI schema hints.
+pub fn list_db_columns(conn: Connection, database: str) -> Vec<TableColumnEntry> needs { http.Client } fails { DbError } {
+    let q = "SELECT table, name, type FROM system.columns WHERE database = '${escape_sql_str(database)}' ORDER BY table, position LIMIT 8000"
+    let res = execute_clickhouse(conn, database, q, true)?
+    let out: Vec<TableColumnEntry> = []
+    for row in res.rows {
+        if row.len() >= 3 {
+            out.push(TableColumnEntry {
+                table: row[0].clone(),
+                name: row[1].clone(),
+                col_type: row[2].clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Builds a rich zero-LLM Table Card: DDL + engine/keys/size metadata + 5 sample rows.
+pub fn fetch_table_card(conn: Connection, database: str, table: str) -> TableCard needs { http.Client } fails { DbError } {
+    let meta_q = "SELECT engine, partition_key, sorting_key, coalesce(total_rows, 0), coalesce(total_bytes, 0), create_table_query FROM system.tables WHERE database = '${escape_sql_str(database)}' AND name = '${escape_sql_str(table)}' LIMIT 1"
+    let mres = execute_clickhouse(conn, database, meta_q, true)?
+    let engine = ""
+    let partition_key = ""
+    let sorting_key = ""
+    let total_rows: u64 = 0
+    let total_bytes: u64 = 0
+    let ddl = ""
+    if mres.rows.len() > 0 && mres.rows[0].len() >= 6 {
+        let r = mres.rows[0]
+        engine = r[0].clone()
+        partition_key = r[1].clone()
+        sorting_key = r[2].clone()
+        total_rows = std.num.parse_u64(r[3]) catch { std.Malformed => 0, std.Overflow => 0 }
+        total_bytes = std.num.parse_u64(r[4]) catch { std.Malformed => 0, std.Overflow => 0 }
+        ddl = r[5].clone()
+    }
+    let cols_q = "SELECT name, type, if(default_kind != '', concat(default_kind, ' ', default_expression), ''), comment FROM system.columns WHERE database = '${escape_sql_str(database)}' AND table = '${escape_sql_str(table)}' ORDER BY position LIMIT 200"
+    let cols_res: Vec<TableCardCol> = try {
+        let cr = execute_clickhouse(conn, database, cols_q, true)?
+        let out: Vec<TableCardCol> = []
+        for row in cr.rows {
+            if row.len() >= 4 {
+                out.push(TableCardCol {
+                    name: row[0].clone(),
+                    col_type: row[1].clone(),
+                    default_expr: row[2].clone(),
+                    comment: row[3].clone(),
+                })
+            }
+        }
+        out
+    } catch {
+        DbError { .. } => []
+    }
+    let sample_q = "SELECT * FROM ${escape_ident(database)}.${escape_ident(table)} LIMIT 5"
+    let sample_res: Option<QueryResult> = try {
+        .Some(execute_clickhouse_with_opts(
+            conn,
+            database,
+            sample_q,
+            ClickHouseUrlOpts { readonly: true, use_json_compact: true, query_id: "", max_result_rows: 5 },
+        )?)
+    } catch {
+        DbError { .. } => .None
+    }
+    TableCard {
+        database: database.clone(),
+        name: table.clone(),
+        engine,
+        partition_key,
+        sorting_key,
+        total_rows,
+        total_bytes,
+        ddl,
+        columns: cols_res,
+        sample: sample_res,
+    }
+}

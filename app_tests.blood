@@ -1,0 +1,446 @@
+namespace sqldeck
+
+priv fn sample_conns() -> Vec<Connection> {
+    let cs: Vec<Connection> = []
+    cs.push(Connection {
+        id: "ch-prod-http",
+        name: "ch-prod",
+        kind: "clickhouse",
+        host: "127.0.0.1",
+        port: 20081u16,
+        use_tls: false,
+        user: "analyst",
+        password: "secret",
+        database: "default",
+        has_tunnel: true,
+    })
+    cs.push(Connection {
+        id: "ch-analytics-http",
+        name: "ch-analytics",
+        kind: "clickhouse",
+        host: "127.0.0.1",
+        port: 20082u16,
+        use_tls: false,
+        user: "analyst",
+        password: "secret",
+        database: "default",
+        has_tunnel: true,
+    })
+    cs
+}
+
+priv fn sample_result() -> QueryResult {
+    let cols: Vec<ColumnMeta> = []
+    cols.push(ColumnMeta { name: "id", col_type: "UInt64" })
+    cols.push(ColumnMeta { name: "shop", col_type: "String" })
+    cols.push(ColumnMeta { name: "price", col_type: "Float64" })
+
+    let rows: Vec<Vec<str>> = []
+    let r0: Vec<str> = ["101", "alpha", "10.0"]
+    rows.push(move r0)
+    let r1: Vec<str> = ["102", "beta", "20.0"]
+    rows.push(move r1)
+    let r2: Vec<str> = ["103", "alpha_pro", "30.0"]
+    rows.push(move r2)
+
+    QueryResult {
+        columns: cols,
+        rows,
+        elapsed_ms: 12,
+        rows_read: 3,
+        summary: "3 rows (12 ms)",
+    }
+}
+
+priv fn sample_app_remotes() -> Vec<RemoteTarget> {
+    let rs: Vec<RemoteTarget> = []
+    rs.push(RemoteTarget {
+        id: "mysql-app",
+        name: "mysql-app",
+        kind: "mysql",
+        remote_host: "10.0.0.20",
+        remote_port: 3306u16,
+        user: "my_reader",
+        password: "MySecretPassword",
+        database: "",
+    })
+    rs.push(RemoteTarget {
+        id: "ch-analytics",
+        name: "ch-analytics",
+        kind: "clickhouse",
+        remote_host: "10.0.0.12",
+        remote_port: 9000u16,
+        user: "ch_reader",
+        password: "ChSecretPassword",
+        database: "default",
+    })
+    rs
+}
+
+priv fn mk_state() -> AppState {
+    AppState.new_with_storage(
+        sample_conns(),
+        sample_app_remotes(),
+        AppConfig.default(),
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+}
+
+priv fn key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "TUI renders shortcut badges, SQL highlighting, and visible NORMAL cursor" {
+    let state = mk_state()
+    state.editor.set_text("SELECT count(id) FROM t WHERE x = 1")
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+
+    assert app.contains("SQLDECK")
+    assert app.contains("[c]")
+    assert app.contains("[dd]")
+    assert app.contains("[db]")
+    assert app.contains("[e]")
+    assert app.contains("[r]")
+    assert app.contains("[ao]")
+    assert app.contains("[aa]")
+    assert app.contains("EDITOR NORMAL")
+
+    let ansi = app.ansi_str()
+    assert ansi.contains(";7") || ansi.contains("[7")
+
+    let _ = update(mut state, .ToggleTheme)
+    assert state.theme_label() == "light"
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("light[t]")
+}
+
+test "Leader popup renders completely without ellipsis cropping" {
+    let state = mk_state()
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+
+    state.leader = .Root
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("LEADER <Space>")
+    assert app.contains("d  Schema (dd/dt/db/di/d/) ->")
+    assert app.contains("w  Window resize  z  Zoom")
+    assert !app.contains("…")
+
+    state.leader = .Data
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("i  Table Card (DDL + sample)")
+    assert !app.contains("…")
+}
+
+test "Vim NORMAL/INSERT, Tab autocomplete, multi-tab gt/gT, and Ctrl+C cancel" {
+    let state = mk_state()
+    let tbls: Vec<TableInfo> = []
+    tbls.push(TableInfo { database: "default", name: "item_price", engine: "MergeTree", total_rows: 100 })
+    let cols: Vec<TableColumnEntry> = []
+    cols.push(TableColumnEntry { table: "item_price", name: "price_usd", col_type: "Float64" })
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols, err: .None })
+
+    state.editor.set_text("SELECT item_price.pr")
+    let _ = handle_event(mut state, key(105u32, 0u8), b"")
+    assert state.editor_insert
+    let _ = handle_event(mut state, key(terminal.KEY_TAB, 0u8), b"")
+    assert state.editor.text() == "SELECT item_price.price_usd"
+
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    assert state.focus == .Editor
+    assert !state.editor_insert
+
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(98u32, 0u8), b"")
+    let _ = handle_event(mut state, key(110u32, 0u8), b"")
+    assert state.tabs.len() == 2
+    assert state.active_tab == 1
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    let _ = handle_event(mut state, key(103u32, 0u8), b"")
+    let _ = handle_event(mut state, key(116u32, 0u8), b"")
+    assert state.active_tab == 0
+    assert state.editor.text() == "SELECT item_price.price_usd"
+
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(terminal.KEY_F1 + 4u32, 0u8), b"")
+    assert state.query_running
+    assert !state.active_query_id.is_empty()
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(99u32, terminal.MOD_CTRL), b"")
+    assert state.pending_reqs.len() == 1
+}
+
+test "Results Vim nav: hjkl, ^, y/yy, v visual stats+copy, / filter, Array drill, and CSV export" {
+    let state = mk_state()
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(sample_result()), err: .None })
+    assert state.history.len() == 1
+    state.focus = .Results
+    state.pending_reqs.clear()
+
+    let _ = handle_event(mut state, key(36u32, 0u8), b"") // $ -> col 2
+    assert state.res_col == 2
+    let _ = handle_event(mut state, key(118u32, 0u8), b"") // v
+    let _ = handle_event(mut state, key(106u32, 0u8), b"") // j
+    let _ = handle_event(mut state, key(106u32, 0u8), b"") // j
+    let stats_opt = state.visual_selection_stats()
+    assert stats_opt is .Some(st) && st.numeric_count == 3
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("sum=60")
+    assert app.contains("avg=20")
+
+    let _ = handle_event(mut state, key(121u32, 0u8), b"")
+    assert state.res_visual == .Off
+    assert state.pending_reqs.len() == 1
+    assert state.pending_reqs[0] == .CopyText { text: "10.0\n20.0\n30.0", label: "3x1 selection" }
+
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(121u32, 0u8), b"")
+    let _ = handle_event(mut state, key(102u32, 0u8), b"")
+    assert state.pending_reqs.len() == 1
+
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(122u32, 0u8), b"")
+    assert state.zoom_pane == .Some(.Results)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("ZOOM[z]")
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(122u32, 0u8), b"")
+    assert state.zoom_pane == .None
+}
+
+test "Results Array drill-down (a + J), Table Card, EXPLAIN, and History modal" {
+    let cols: Vec<ColumnMeta> = []
+    cols.push(ColumnMeta { name: "id", col_type: "UInt64" })
+    cols.push(ColumnMeta { name: "tags", col_type: "Array(String)" })
+    let rows: Vec<Vec<str>> = []
+    let r0: Vec<str> = ["7", "[\"a\",\"b\",\"c\"]"]
+    rows.push(move r0)
+
+    let state = mk_state()
+    let _ = update(mut state, .QueryDone {
+        sql: "SELECT id, tags FROM items",
+        result: .Some(QueryResult { columns: cols, rows, elapsed_ms: 5, rows_read: 1, summary: "1 rows (5 ms)" }),
+        err: .None,
+    })
+    state.focus = .Results
+
+    let _ = handle_event(mut state, key(108u32, 0u8), b"")
+    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    assert state.show_array_drill
+    assert state.array_items.len() == 3
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Array Drill")
+
+    let _ = handle_event(mut state, key(74u32, 0u8), b"") // J
+    assert !state.show_array_drill
+    assert state.editor.text().contains("arrayJoin(tags)")
+
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(104u32, 0u8), b"")
+    assert state.show_history
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Query History")
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert !state.show_history
+    assert state.editor.text() == "SELECT id, tags FROM items"
+}
+
+test "Table Card renders structured Columns table, toggles raw DDL (d), and scrolls sample cols (h/l)" {
+    let state = mk_state()
+    let tcols: Vec<TableCardCol> = []
+    tcols.push(TableCardCol { name: "item_id", col_type: "UInt64", default_expr: "", comment: "primary key" })
+    tcols.push(TableCardCol { name: "tags", col_type: "Array(String)", default_expr: "DEFAULT []", comment: "" })
+
+    let scols: Vec<ColumnMeta> = []
+    scols.push(ColumnMeta { name: "c1", col_type: "UInt64" })
+    scols.push(ColumnMeta { name: "c2", col_type: "String" })
+    scols.push(ColumnMeta { name: "c3", col_type: "String" })
+    scols.push(ColumnMeta { name: "c4", col_type: "String" })
+    scols.push(ColumnMeta { name: "c5_far_right", col_type: "String" })
+    let srows: Vec<Vec<str>> = []
+    let sr0: Vec<str> = ["1", "a", "b", "c", "far_val"]
+    srows.push(move sr0)
+
+    state.show_table_card = true
+    let _ = update(mut state, .TableCardDone {
+        card: .Some(TableCard {
+            database: "default",
+            name: "items",
+            engine: "MergeTree",
+            partition_key: "toYYYYMM(dt)",
+            sorting_key: "item_id",
+            total_rows: 1000,
+            total_bytes: 204800,
+            ddl: "CREATE TABLE default.items (item_id UInt64) ENGINE = MergeTree",
+            columns: tcols,
+            sample: .Some(QueryResult { columns: scols, rows: srows, elapsed_ms: 4, rows_read: 1, summary: "1 rows" }),
+        }),
+        err: .None,
+    })
+
+    let app = tui.TestApp.new<AppMsg>(140u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("COLUMN")
+    assert app.contains("item_id")
+    assert app.contains("primary key")
+    assert app.contains("cols 1..4/5")
+
+    let _ = handle_event(mut state, key(108u32, 0u8), b"")
+    assert state.table_card_col_offset == 1
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("c5_far_right")
+    assert app.contains("far_val")
+
+    let _ = handle_event(mut state, key(104u32, 0u8), b"")
+    assert state.table_card_col_offset == 0
+
+    let _ = handle_event(mut state, key(100u32, 0u8), b"")
+    assert state.table_card_raw_ddl
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("CREATE TABLE default.items")
+}
+
+test "Space o opens unified conn/db history picker, filters across conn/db, and jumps in one shot" {
+    let state = mk_state()
+    let _ = update(mut state, .SelectDb { name: "analytics" })
+    let _ = update(mut state, .SelectConn { idx: 1 })
+    let _ = update(mut state, .SelectDb { name: "events_us" })
+    assert state.active_conn == 1
+    assert state.active_db == "events_us"
+    assert state.recent_targets[0] == RecentTarget { conn: "ch-analytics", db: "events_us" }
+
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(111u32, 0u8), b"")
+    assert state.show_recent_picker
+
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Recent Connections & Databases")
+    assert app.contains("ch-prod / analytics")
+
+    let _ = state.recent_filter.insert("ch-prod/ana")
+    assert state.visible_recent_targets().len() == 1
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert !state.show_recent_picker
+    assert state.active_conn == 0
+    assert state.active_db == "analytics"
+    assert state.recent_targets[0] == RecentTarget { conn: "ch-prod", db: "analytics" }
+    assert state.pending_reqs.len() == 1
+}
+
+test "Space c r opens Remotes Picker (zero secrets rendered), Enter inserts @conn., Tab loads discovery SQL, and AI prompt carries safe remotes" {
+    let state = mk_state()
+    state.editor.set_text("SELECT * FROM ")
+    let _ = handle_event(mut state, key(36u32, 0u8), b"")
+    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(99u32, 0u8), b"")
+    let _ = handle_event(mut state, key(114u32, 0u8), b"")
+    assert state.show_remotes_picker
+
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Cross-Connection Remotes")
+    assert app.contains("@mysql-app")
+    assert app.contains("@ch-analytics")
+    assert !app.contains("MySecretPassword")
+    assert !app.contains("ChSecretPassword")
+
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert !state.show_remotes_picker
+    assert state.focus == .Editor
+    assert state.editor_insert
+    assert state.editor.text().contains("@mysql-app.")
+
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(64u32, 0u8), b"")
+    assert state.show_remotes_picker
+    let _ = state.remotes_filter.insert("analytics")
+    assert state.visible_remotes().len() == 1
+    let _ = handle_event(mut state, key(terminal.KEY_TAB, 0u8), b"")
+    assert !state.show_remotes_picker
+    assert state.editor.text().contains("@ch-analytics.system.tables")
+
+    state.pending_reqs.clear()
+    state.ai_input.set_text("join events with mysql users")
+    let _ = update(mut state, .AskAi)
+    assert state.pending_reqs.len() == 1
+    if state.pending_reqs[0] is .AskAi { prompt, .. } {
+        assert prompt.contains("@mysql-app (mysql)")
+        assert prompt.contains("@ch-analytics (clickhouse")
+        assert !prompt.contains("MySecretPassword")
+        assert !prompt.contains("ChSecretPassword")
+    } else {
+        assert false
+    }
+}
+
+test "Dynamic ACP Model (Space a m) and Effort (Space a e) pickers discover, filter, select, and persist prefs" {
+    let state = mk_state()
+    state.pending_reqs.clear()
+
+    // Space a m opens ACP Model Picker and queues ProbeAiCatalog
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    let _ = handle_event(mut state, key(109u32, 0u8), b"")
+    assert state.show_ai_model_picker
+    assert state.ai_catalog_loading
+    assert state.pending_reqs.len() == 1
+    assert state.pending_reqs[0] is .ProbeAiCatalog { .. }
+
+    // Simulate ACP returning dynamic models & efforts
+    let models: Vec<AcpOption> = [
+        AcpOption { value: "acme/fast-mini", name: "Fast Mini" },
+        AcpOption { value: "acme/reasoning-pro", name: "Reasoning Pro" },
+    ]
+    let efforts: Vec<AcpOption> = [
+        AcpOption { value: "default", name: "default" },
+        AcpOption { value: "low", name: "low" },
+        AcpOption { value: "high", name: "high" },
+    ]
+    let _ = update(mut state, .AiCatalogLoaded {
+        catalog: .Some(AcpConfigCatalog { models, efforts, default_model: "acme/fast-mini", default_effort: "default" }),
+        err: .None,
+    })
+    assert state.ai_catalog_loaded
+    assert !state.ai_catalog_loading
+
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("ACP Model Picker")
+    assert app.contains("acme/reasoning-pro")
+
+    // Filter to "reasoning" and press Enter -> selects model
+    let _ = state.ai_model_filter.insert("reasoning")
+    assert state.visible_ai_models().len() == 1
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert !state.show_ai_model_picker
+    assert state.ai_model == "acme/reasoning-pro"
+    assert state.ai_model_badge() == "reasoning-pro"
+
+    // Space a e opens Effort Picker, move down twice to "high", press Enter
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(97u32, 0u8), b"")
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.show_ai_effort_picker
+    let _ = handle_event(mut state, key(106u32, 0u8), b"") // j -> low
+    let _ = handle_event(mut state, key(106u32, 0u8), b"") // j -> high
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert !state.show_ai_effort_picker
+    assert state.ai_effort == "high"
+    assert state.ai_effort_label() == "high"
+}

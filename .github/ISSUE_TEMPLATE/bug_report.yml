@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a defect in sqldeck
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: sqldeck version & OS
+      placeholder: "sqldeck 0.4.0 · macOS 15 / Ubuntu 24.04 · Ghostty"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Redact any real hostnames, usernames, or passwords before submitting.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true

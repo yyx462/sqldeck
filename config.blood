@@ -1,0 +1,597 @@
+namespace sqldeck
+
+/// One SQL connection parsed from `connections.ini` (read-only).
+/// Intentionally omits `std.Show` so passwords cannot leak via debug printing.
+@derive(std.Eq)
+pub struct Connection {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub host: str,
+    pub port: u16,
+    pub use_tls: bool,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub has_tunnel: bool,
+}
+
+/// One remote cross-connection target parsed from `connections.ini` (server-side reachable address).
+/// Intentionally omits `std.Show` so passwords cannot leak via debug printing.
+@derive(std.Eq)
+pub struct RemoteTarget {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub remote_host: str,
+    pub remote_port: u16,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+}
+
+@derive(std.Eq)
+pub struct DbConfig {
+    pub connections: Vec<Connection>,
+    pub remotes: Vec<RemoteTarget>,
+}
+
+/// Optional user-defined AI quick preset (`label = model[:effort]`) from local `config.ini`.
+@derive(std.Eq)
+pub struct AiPreset {
+    pub label: str,
+    pub model: str,
+    pub effort: str,
+}
+
+/// User-level application configuration from `~/.config/sqldeck/config.ini`.
+@derive(std.Eq)
+pub struct AppConfig {
+    pub connections_file: str,
+    pub tunnel_command: str,
+    pub tunnel_keep_secs: u64,
+    pub acp_command: str,
+    pub ai_presets: Vec<AiPreset>,
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        connections_file: "",
+        tunnel_command: "",
+        tunnel_keep_secs: 600,
+        acp_command: "opencode acp",
+        ai_presets: [],
+    }
+}
+
+priv struct IniSection {
+    id: str,
+    db_type: str,
+    tunnel: str,
+    host: str,
+    port: str,
+    remote_host: str,
+    remote_port: str,
+    persistent_port: str,
+    tls: str,
+    scheme: str,
+    user: str,
+    password: str,
+    database: str,
+}
+
+priv fn empty_section(move id: str) -> IniSection {
+    IniSection {
+        id,
+        db_type: "",
+        tunnel: "",
+        host: "",
+        port: "",
+        remote_host: "",
+        remote_port: "",
+        persistent_port: "",
+        tls: "",
+        scheme: "",
+        user: "",
+        password: "",
+        database: "",
+    }
+}
+
+priv fn strip_http_suffix(name: str) -> str {
+    if name.ends_with("-https") && name.len() > 6 {
+        name[0..(name.len() - 6)].clone()
+    } else if name.ends_with("-http") && name.len() > 5 {
+        name[0..(name.len() - 5)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn parse_port(raw: str, fallback: u16) -> u16 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return fallback
+    }
+    let parsed = std.num.parse_u64(trimmed) catch { std.Malformed => 0, std.Overflow => 0 }
+    if parsed > 0 && parsed <= 65535 {
+        parsed.to_u16()
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_bool_flag(raw: str) -> bool {
+    let t = raw.trim()
+    t == "true" || t == "1" || t == "yes" || t == "on" || t == "TRUE" || t == "YES"
+}
+
+/// Resolves `env:VAR_NAME` indirection so credentials can be kept out of plaintext INI files.
+pub fn resolve_secret_value(raw: str) -> str needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("env:") && trimmed.len() > 4 {
+        let var_name = trimmed[4..trimmed.len()].trim()
+        return std.sys.Env.var(var_name) ?? ""
+    }
+    trimmed
+}
+
+/// Expands leading `~/` to `$HOME/`.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    let p = path.trim()
+    if p == "~" {
+        return std.sys.Env.var("HOME") ?? "."
+    }
+    if p.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? "."
+        return std.path.join(home, p[2..p.len()].clone())
+    }
+    p
+}
+
+priv fn finalize_section(sec: IniSection) -> Option<Connection> {
+    if sec.id.is_empty() {
+        return .None
+    }
+    let kind = sec.db_type.trim()
+    let is_https = kind == "clickhouse-https"
+    if kind != "clickhouse-http" && !is_https {
+        return .None
+    }
+    let use_tls = is_https || parse_bool_flag(sec.tls) || sec.scheme.trim() == "https"
+    let default_port = if use_tls { 8443u16 } else { 8123u16 }
+    let has_tunnel = !sec.tunnel.trim().is_empty()
+    let host = if has_tunnel {
+        "127.0.0.1"
+    } else {
+        let rh = sec.remote_host.trim()
+        if !rh.is_empty() {
+            rh
+        } else {
+            let dh = sec.host.trim()
+            if dh.is_empty() { "127.0.0.1" } else { dh }
+        }
+    }
+    let port = if has_tunnel {
+        parse_port(sec.persistent_port, default_port)
+    } else if !sec.remote_port.trim().is_empty() {
+        parse_port(sec.remote_port, default_port)
+    } else {
+        parse_port(sec.port, default_port)
+    }
+    let db = sec.database.trim()
+    let database = if db.is_empty() { "default" } else { db }
+    .Some(Connection {
+        id: sec.id.clone(),
+        name: strip_http_suffix(sec.id),
+        kind: "clickhouse",
+        host,
+        port,
+        use_tls,
+        user: sec.user.trim(),
+        password: sec.password.trim(),
+        database,
+        has_tunnel,
+    })
+}
+
+priv fn finalize_remote(sec: IniSection) -> Option<(RemoteTarget, bool)> {
+    if sec.id.is_empty() || sec.id.starts_with("ssh:") {
+        return .None
+    }
+    let raw_kind = sec.db_type.trim()
+    let kind = ""
+    let default_port = 0u16
+    let is_fallback = false
+    let name = sec.id.clone()
+    if raw_kind == "mysql" {
+        kind = "mysql"
+        default_port = 3306u16
+    } else if raw_kind == "clickhouse" {
+        kind = "clickhouse"
+        default_port = 9000u16
+    } else if raw_kind == "postgres" || raw_kind == "postgresql" {
+        kind = "postgresql"
+        default_port = 5432u16
+    } else if raw_kind == "clickhouse-http" || raw_kind == "clickhouse-https" {
+        kind = "clickhouse"
+        default_port = 9000u16
+        is_fallback = true
+        name = strip_http_suffix(sec.id)
+    } else {
+        return .None
+    }
+    let rh = sec.remote_host.trim()
+    let h = if !rh.is_empty() {
+        rh
+    } else {
+        let direct = sec.host.trim()
+        if !direct.is_empty() {
+            direct
+        } else if sec.tunnel.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            return .None
+        }
+    }
+    let p = if is_fallback {
+        default_port
+    } else if !sec.remote_port.trim().is_empty() {
+        parse_port(sec.remote_port, default_port)
+    } else {
+        parse_port(sec.port, default_port)
+    }
+    .Some((
+        RemoteTarget {
+            id: sec.id.clone(),
+            name,
+            kind,
+            remote_host: h,
+            remote_port: p,
+            user: sec.user.trim(),
+            password: sec.password.trim(),
+            database: sec.database.trim(),
+        },
+        is_fallback,
+    ))
+}
+
+priv fn push_remote_candidate(
+    mut primary: Vec<RemoteTarget>,
+    mut fallbacks: Vec<RemoteTarget>,
+    sec: IniSection,
+) {
+    if finalize_remote(sec) is .Some((target, is_fallback)) {
+        if is_fallback {
+            fallbacks.push(move target)
+        } else {
+            primary.push(move target)
+        }
+    }
+}
+
+/// Parses both primary ClickHouse HTTP(S) connections and cross-connection remote targets from INI text.
+pub fn parse_db_config(content: str) -> DbConfig {
+    let connections: Vec<Connection> = []
+    let primary_remotes: Vec<RemoteTarget> = []
+    let fallback_remotes: Vec<RemoteTarget> = []
+    let cur = empty_section("")
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            if finalize_section(cur) is .Some(conn) {
+                connections.push(move conn)
+            }
+            push_remote_candidate(mut primary_remotes, mut fallback_remotes, cur)
+            let sec_name = line[1..(line.len() - 1)].trim()
+            cur = empty_section(move sec_name)
+            continue
+        }
+        let eq_pos = line.find("=") catch { std.NotFound => continue }
+        let key = line[0..eq_pos].trim()
+        let val = line[(eq_pos + 1)..line.len()].trim()
+        if key == "type" {
+            cur.db_type = val
+        } else if key == "tunnel" {
+            cur.tunnel = val
+        } else if key == "host" {
+            cur.host = val
+        } else if key == "port" {
+            cur.port = val
+        } else if key == "remote_host" {
+            cur.remote_host = val
+        } else if key == "remote_port" {
+            cur.remote_port = val
+        } else if key == "persistent_port" {
+            cur.persistent_port = val
+        } else if key == "tls" {
+            cur.tls = val
+        } else if key == "scheme" {
+            cur.scheme = val
+        } else if key == "user" {
+            cur.user = val
+        } else if key == "password" {
+            cur.password = val
+        } else if key == "database" {
+            cur.database = val
+        }
+    }
+    if finalize_section(cur) is .Some(conn) {
+        connections.push(move conn)
+    }
+    push_remote_candidate(mut primary_remotes, mut fallback_remotes, cur)
+
+    let remotes: Vec<RemoteTarget> = []
+    for r in primary_remotes {
+        remotes.push(r.clone())
+    }
+    for fb in fallback_remotes {
+        let exists = for r in remotes {
+            if r.name == fb.name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            remotes.push(fb.clone())
+        }
+    }
+    DbConfig { connections, remotes }
+}
+
+/// Parses comma-separated AI presets (`label=model[:effort], ...`).
+pub fn parse_ai_presets(raw: str) -> Vec<AiPreset> {
+    let out: Vec<AiPreset> = []
+    for item in raw.split(",") {
+        let entry = item.trim()
+        if entry.is_empty() {
+            continue
+        }
+        let eq_pos = entry.find("=") catch { std.NotFound => continue }
+        let label = entry[0..eq_pos].trim()
+        let rhs = entry[(eq_pos + 1)..entry.len()].trim()
+        if label.is_empty() || rhs.is_empty() {
+            continue
+        }
+        // Split optional trailing `:effort` (last ':' if suffix is a known effort token)
+        let model = rhs.clone()
+        let effort = ""
+        let colon_pos: Option<u64> = .None
+        let i = rhs.len()
+        while i > 0 {
+            i -= 1
+            if rhs.byte(i) == 58u8 {
+                colon_pos = .Some(i)
+                break
+            }
+        }
+        if colon_pos is .Some(cp) {
+            let tail = rhs[(cp + 1)..rhs.len()].trim()
+            if tail == "low" || tail == "medium" || tail == "high" || tail == "max" || tail == "default" {
+                model = rhs[0..cp].trim()
+                effort = tail
+            }
+        }
+        if !model.is_empty() {
+            out.push(AiPreset { label, model, effort })
+        }
+    }
+    out
+}
+
+/// Parses `~/.config/sqldeck/config.ini` without touching the filesystem.
+pub fn parse_app_config(content: str) -> AppConfig {
+    let cfg = AppConfig.default()
+    let section = ""
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            section = line[1..(line.len() - 1)].trim()
+            continue
+        }
+        let eq_pos = line.find("=") catch { std.NotFound => continue }
+        let key = line[0..eq_pos].trim()
+        let val = line[(eq_pos + 1)..line.len()].trim()
+        if section == "paths" && key == "connections_file" {
+            cfg.connections_file = val
+        } else if section == "tunnel" && key == "command" {
+            cfg.tunnel_command = val
+        } else if section == "tunnel" && key == "keep_secs" {
+            cfg.tunnel_keep_secs = std.num.parse_u64(val) catch { std.Malformed => 600, std.Overflow => 600 }
+        } else if section == "ai" && key == "acp_command" && !val.is_empty() {
+            cfg.acp_command = val
+        } else if section == "ai" && key == "presets" {
+            cfg.ai_presets = parse_ai_presets(val)
+        }
+    }
+    cfg
+}
+
+pub fn default_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg.trim(), "sqldeck")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".config/sqldeck")
+}
+
+pub fn default_app_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SQLDECK_CONFIG") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return expand_tilde(custom)
+        }
+    }
+    std.path.join(default_config_dir(), "config.ini")
+}
+
+pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = default_app_config_path()
+    let cfg = try {
+        let text = std.sys.Fs.read_text(path)?
+        parse_app_config(text)
+    } catch {
+        std.sys.IoError { .. } => AppConfig.default(),
+        std.Malformed => AppConfig.default(),
+    }
+    if std.sys.Env.var("SQLDECK_ACP_CMD") is .Some(cmd_env) {
+        if !cmd_env.trim().is_empty() {
+            cfg.acp_command = cmd_env.trim()
+        }
+    }
+    if std.sys.Env.var("SQLDECK_TUNNEL_CMD") is .Some(tun_env) {
+        if !tun_env.trim().is_empty() {
+            cfg.tunnel_command = tun_env.trim()
+        }
+    }
+    if std.sys.Env.var("SQLDECK_KEEP_SECS") is .Some(keep_env) {
+        cfg.tunnel_keep_secs = std.num.parse_u64(keep_env.trim()) catch {
+            std.Malformed => cfg.tunnel_keep_secs,
+            std.Overflow => cfg.tunnel_keep_secs,
+        }
+    }
+    cfg
+}
+
+pub fn resolve_connections_path(app_cfg: AppConfig) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SQLDECK_CONNECTIONS") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return expand_tilde(custom)
+        }
+    }
+    if !app_cfg.connections_file.trim().is_empty() {
+        return expand_tilde(app_cfg.connections_file)
+    }
+    std.path.join(default_config_dir(), "connections.ini")
+}
+
+pub fn load_db_config(path: str) -> DbConfig needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let cfg = parse_db_config(text)
+    let conns: Vec<Connection> = []
+    for c in cfg.connections {
+        let nc = c.clone()
+        nc.password = resolve_secret_value(c.password)
+        conns.push(move nc)
+    }
+    let rems: Vec<RemoteTarget> = []
+    for r in cfg.remotes {
+        let nr = r.clone()
+        nr.password = resolve_secret_value(r.password)
+        rems.push(move nr)
+    }
+    DbConfig { connections: conns, remotes: rems }
+}
+
+pub const STARTER_CONNECTIONS_INI: str = """
+# sqldeck connections — keep permissions 0600 (`chmod 600 connections.ini`)
+# Passwords may be literal or `env:ENV_VAR_NAME` so secrets stay out of disk files.
+
+[local-http]
+type = clickhouse-http
+host = 127.0.0.1
+port = 8123
+user = default
+password =
+database = default
+
+# Example ClickHouse Cloud (HTTPS):
+# [cloud-https]
+# type = clickhouse-https
+# host = your-instance.clickhouse.cloud
+# port = 8443
+# user = default
+# password = env:CLICKHOUSE_CLOUD_PASSWORD
+# database = default
+
+# Example cross-connection MySQL remote (use `@app-mysql.mydb.users` in SQL):
+# [app-mysql]
+# type = mysql
+# remote_host = 10.0.0.20
+# remote_port = 3306
+# user = readonly
+# password = env:MYSQL_READONLY_PASSWORD
+"""
+
+pub const STARTER_CONFIG_INI: str = """
+# sqldeck app config (~/.config/sqldeck/config.ini)
+
+[paths]
+# Optional override for connections file path:
+# connections_file = ~/.config/sqldeck/connections.ini
+
+[ai]
+# Any Agent Client Protocol (ACP) stdio command:
+acp_command = opencode acp
+# Optional quick model presets (label=model[:effort], comma-separated):
+# presets = fast=provider/fast-model:low, deep=provider/reasoning-model:high
+
+[tunnel]
+# Optional external tunnel manager CLI supporting `status`, `up --holder`, `down --holder`, `list`:
+# command =
+keep_secs = 600
+"""
+
+/// Writes starter `~/.config/sqldeck/connections.ini` and `config.ini` (0600) if missing.
+pub fn init_starter_config() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = default_config_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let created: Vec<str> = []
+    let conn_path = std.path.join(dir, "connections.ini")
+    let conn_exists = std.sys.Fs.exists(conn_path) catch { std.sys.IoError { .. } => false }
+    if !conn_exists {
+        std.sys.write_text(conn_path, STARTER_CONNECTIONS_INI)?
+        let cm = std.sys.command("chmod")
+        cm.args.push("600")
+        cm.args.push(conn_path.clone())
+        let chmod_res: Option<std.sys.Output> = try { std.sys.Process.run(cm)? }
+        let suffix = if chmod_res.is_some() { " (chmod 600)" } else { "" }
+        created.push("${conn_path}${suffix}")
+    }
+    let cfg_path = std.path.join(dir, "config.ini")
+    let cfg_exists = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !cfg_exists {
+        std.sys.write_text(cfg_path, STARTER_CONFIG_INI)?
+        created.push(cfg_path)
+    }
+    created
+}
+
+/// Checks if `path` has group/world permissions (`mode != 600` and `!= 400`). Returns a warning string if loose.
+pub fn check_config_permissions(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    // Try BSD/macOS `stat -f %Lp`, fallback to GNU/Linux `stat -c %a`.
+    let mode = ""
+    let cmd_mac = std.sys.command("stat")
+    cmd_mac.args.push("-f")
+    cmd_mac.args.push("%Lp")
+    cmd_mac.args.push(path.clone())
+    let mac_out: Option<std.sys.Output> = try { std.sys.Process.run(cmd_mac)? }
+    if mac_out is .Some(out) {
+        mode = out.stdout.trim()
+    } else {
+        let cmd_lin = std.sys.command("stat")
+        cmd_lin.args.push("-c")
+        cmd_lin.args.push("%a")
+        cmd_lin.args.push(path.clone())
+        let lin_out: Option<std.sys.Output> = try { std.sys.Process.run(cmd_lin)? }
+        if lin_out is .Some(out) {
+            mode = out.stdout.trim()
+        }
+    }
+    if mode.is_empty() || mode == "600" || mode == "400" {
+        return .None
+    }
+    .Some("Security: ${path} has mode ${mode} (run: chmod 600 ${path})")
+}

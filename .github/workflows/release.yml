@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: blood-0.0.24-linux-x86_64.tar.gz
+            target: sqldeck-linux-x86_64
+          - os: macos-latest
+            asset: blood-0.0.24-macos-arm64.tar.gz
+            target: sqldeck-macos-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Public hygiene check
+        run: sh ./scripts/check_public_hygiene.sh
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.asset }}" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /tmp
+          find /tmp -maxdepth 3 -type f -name blood -exec mv {} "$HOME/.local/bin/blood" \;
+          chmod +x "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test, and package release artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test
+          blood build sqldeck.main -o sqldeck
+          tar -czf "${{ matrix.target }}.tar.gz" sqldeck LICENSE README.md connections.example.ini config.example.ini
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.target }}.tar.gz" > "${{ matrix.target }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.target }}.tar.gz" > "${{ matrix.target }}.sha256"
+          fi
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            ${{ matrix.target }}.tar.gz
+            ${{ matrix.target }}.sha256
+          generate_release_notes: true

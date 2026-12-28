@@ -1,0 +1,570 @@
+namespace sqldeck
+
+pub const APP_VERSION: str = "0.4.0"
+
+/// Standard RFC 4648 base64 encoder for terminal OSC 52 clipboard fallback.
+pub fn base64_encode(input: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = input[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { input[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { input[i + 2].to_u64() } else { 0 }
+        let triple = (b0 * 65536) + (b1 * 256) + b2
+        out.push_byte(alpha.byte((triple / 262144) % 64))
+        out.push_byte(alpha.byte((triple / 4096) % 64))
+        if has1 {
+            out.push_byte(alpha.byte((triple / 64) % 64))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(alpha.byte(triple % 64))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3
+    }
+    out.to_str() catch { std.Malformed => "(invalid-base64)" }
+}
+
+priv fn try_clipboard_cmd(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        child.write_all(std.bytes.of_str(text).view_of())?
+    }
+    let exit_res = child.close_exit() catch {
+        std.sys.IoError { .. } => return false
+    }
+    if write_res is .Err(_) {
+        return false
+    }
+    match exit_res {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Cross-platform clipboard writer: pbcopy (macOS) -> wl-copy (Wayland) -> xclip/xsel (X11) -> OSC 52.
+priv fn copy_to_clipboard(text: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    if try_clipboard_cmd("pbcopy", [], text) {
+        return .None
+    }
+    if try_clipboard_cmd("wl-copy", [], text) {
+        return .None
+    }
+    if try_clipboard_cmd("xclip", ["-selection", "clipboard"], text) {
+        return .None
+    }
+    if try_clipboard_cmd("xsel", ["--clipboard", "--input"], text) {
+        return .None
+    }
+    // Universal fallback: OSC 52 terminal clipboard escape sequence (works over SSH / modern terminals).
+    let b64 = base64_encode(std.bytes.of_str(text).view_of())
+    let seq = std.bytes.Bytes.with_capacity(b64.len() + 10)
+    seq.push_byte(27u8)
+    seq.push_str("]52;c;")
+    seq.push_str(b64)
+    seq.push_byte(7u8)
+    std.sys.Stdio.write_out(seq.view_of()) catch {
+        e => return .Some("clipboard unavailable (pbcopy/wl-copy/xclip/OSC52 failed): ${e}")
+    }
+    .None
+}
+
+priv fn dispatch_pending(
+    mut state: AppState,
+    db_sink: std.sync.Sink<WorkerReq>,
+    ai_sink: std.sync.Sink<WorkerReq>,
+    util_sink: std.sync.Sink<WorkerReq>,
+) {
+    let reqs = std.mem.take(mut state.pending_reqs)
+    for req in reqs {
+        match req {
+            .LoadSchema { .. } => { let _ = db_sink.try_send(req.clone()) },
+            .ExecSql { .. } => { let _ = db_sink.try_send(req.clone()) },
+            .ExplainSql { .. } => { let _ = db_sink.try_send(req.clone()) },
+            .LoadTableCard { .. } => { let _ = db_sink.try_send(req.clone()) },
+            .ProbeAiCatalog { .. } => { let _ = ai_sink.try_send(req.clone()) },
+            .AskAi { .. } => { let _ = ai_sink.try_send(req.clone()) },
+            .CancelQuery { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .CopyText { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .SaveTab { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .AppendHistory { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .SaveRecentTargets { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .SaveAiPrefs { .. } => { let _ = util_sink.try_send(req.clone()) },
+            .ExportCsv { .. } => { let _ = util_sink.try_send(req.clone()) },
+        }
+    }
+}
+
+priv fn run_db_worker(
+    rx: std.sync.Channel<WorkerReq>,
+    ui_tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+) needs { http.Client, terminal.TermWakeSys } {
+    while true {
+        let req = rx.recv() catch { std.sync.ChannelClosed => break }
+        match req {
+            .LoadSchema { conn, database } => {
+                let dbs = list_databases(conn) catch {
+                    e => {
+                        let _ = ui_tx.try_send(.SchemaLoaded { dbs: [], tables: [], cols: [], err: .Some(e.message) })
+                        let _ = waker.wake()
+                        continue
+                    }
+                }
+                let tables = list_tables(conn, database) catch {
+                    e => {
+                        let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables: [], cols: [], err: .Some(e.message) })
+                        let _ = waker.wake()
+                        continue
+                    }
+                }
+                let cols = list_db_columns(conn, database) catch { DbError { .. } => [] }
+                let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables, cols, err: .None })
+                let _ = waker.wake()
+            },
+            .ExecSql { conn, database, sql, readonly, query_id, remotes } => {
+                let res: Result<QueryResult, DbError> = try {
+                    execute_clickhouse_with_remotes(
+                        conn,
+                        database,
+                        sql,
+                        ClickHouseUrlOpts {
+                            readonly,
+                            use_json_compact: true,
+                            query_id,
+                            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+                        },
+                        remotes,
+                    )?
+                }
+                match res {
+                    .Ok(qr) => {
+                        let _ = ui_tx.try_send(.QueryDone { sql, result: .Some(qr), err: .None })
+                    },
+                    .Err(e) => {
+                        let _ = ui_tx.try_send(.QueryDone { sql, result: .None, err: .Some(e.message) })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            .ExplainSql { conn, database, sql, remotes } => {
+                let res: Result<str, DbError> = try {
+                    explain_clickhouse_with_remotes(conn, database, sql, remotes)?
+                }
+                match res {
+                    .Ok(txt) => {
+                        let _ = ui_tx.try_send(.ExplainDone { text: .Some(txt), err: .None })
+                    },
+                    .Err(e) => {
+                        let _ = ui_tx.try_send(.ExplainDone { text: .None, err: .Some(e.message) })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            .LoadTableCard { conn, database, table } => {
+                let res: Result<TableCard, DbError> = try {
+                    fetch_table_card(conn, database, table)?
+                }
+                match res {
+                    .Ok(card) => {
+                        let _ = ui_tx.try_send(.TableCardDone { card: .Some(card), err: .None })
+                    },
+                    .Err(e) => {
+                        let _ = ui_tx.try_send(.TableCardDone { card: .None, err: .Some(e.message) })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn run_ai_worker(
+    rx: std.sync.Channel<WorkerReq>,
+    ui_tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    while true {
+        let req = rx.recv() catch { std.sync.ChannelClosed => break }
+        match req {
+            .ProbeAiCatalog { cwd, acp_command } => {
+                let res: Result<AcpConfigCatalog, AcpError> = try {
+                    probe_acp_catalog(cwd, acp_command)?
+                }
+                match res {
+                    .Ok(cat) => {
+                        let _ = ui_tx.try_send(.AiCatalogLoaded { catalog: .Some(cat), err: .None })
+                    },
+                    .Err(e) => {
+                        let _ = ui_tx.try_send(.AiCatalogLoaded { catalog: .None, err: .Some(e.message) })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            .AskAi { cwd, acp_command, model, effort, prompt } => {
+                let res: Result<(), AcpError> = try {
+                    ask_acp(AcpRequest { cwd, acp_command, model, effort, prompt }) { delta =>
+                        let _ = ui_tx.try_send(.AiDeltaMsg { delta: delta.clone() })
+                        let _ = waker.wake()
+                    }?
+                }
+                match res {
+                    .Ok(()) => {
+                        let _ = ui_tx.try_send(.AiDone { err: .None })
+                    },
+                    .Err(e) => {
+                        let _ = ui_tx.try_send(.AiDone { err: .Some(e.message) })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn run_util_worker(
+    rx: std.sync.Channel<WorkerReq>,
+    ui_tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+    dl_dir: str,
+) needs { http.Client, std.sys.Process, std.sys.Stdio, std.sys.Fs, terminal.TermWakeSys } {
+    while true {
+        let req = rx.recv() catch { std.sync.ChannelClosed => break }
+        match req {
+            .CancelQuery { conn, query_id } => {
+                let res: Result<(), DbError> = try {
+                    cancel_clickhouse_query(conn, query_id)?
+                }
+                match res {
+                    .Ok(()) => { let _ = ui_tx.try_send(.CancelDone { err: .None }) },
+                    .Err(e) => { let _ = ui_tx.try_send(.CancelDone { err: .Some(e.message) }) },
+                }
+                let _ = waker.wake()
+            },
+            .CopyText { text, label } => {
+                let err = copy_to_clipboard(text)
+                let _ = ui_tx.try_send(.Copied { label, err })
+                let _ = waker.wake()
+            },
+            .SaveTab { dir, idx, sql } => {
+                let save_res: Result<(), std.sys.IoError> = try { save_tab_file(dir, idx, sql)? }
+                if save_res is .Err(_) {
+                    let _ = waker.wake()
+                }
+            },
+            .AppendHistory { path, entry } => {
+                let hist_res: Result<(), std.sys.IoError> = try { append_history_file(path, entry)? }
+                if hist_res is .Err(_) {
+                    let _ = waker.wake()
+                }
+            },
+            .SaveRecentTargets { path, items } => {
+                let rec_res: Result<(), std.sys.IoError> = try { save_recent_targets_file(path, items)? }
+                if rec_res is .Err(_) {
+                    let _ = waker.wake()
+                }
+            },
+            .SaveAiPrefs { path, prefs } => {
+                let pref_res: Result<(), std.sys.IoError> = try { save_ai_prefs_file(path, prefs)? }
+                if pref_res is .Err(_) {
+                    let _ = waker.wake()
+                }
+            },
+            .ExportCsv { conn_name, seq, csv_text } => {
+                let res: Result<str, std.sys.IoError> = try {
+                    export_csv_file(dl_dir, conn_name, seq, csv_text)?
+                }
+                match res {
+                    .Ok(p) => { let _ = ui_tx.try_send(.Exported { path: .Some(p), err: .None }) },
+                    .Err(e) => { let _ = ui_tx.try_send(.Exported { path: .None, err: .Some("${e}") }) },
+                }
+                let _ = waker.wake()
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn run_cli_query(
+    conns: Vec<Connection>,
+    remotes: Vec<RemoteTarget>,
+    conn_filter: str,
+    sql: str,
+) -> u8 needs { http.Client, std.sys.Stdio } {
+    if conns.is_empty() {
+        std.sys.Stdio.eprintln("sqldeck: no connections found (run `sqldeck --init` to create starter config)")
+        return 1u8
+    }
+    let chosen = conns[0].clone()
+    if !conn_filter.is_empty() {
+        let found = for c in conns {
+            if c.name == conn_filter || c.id == conn_filter {
+                chosen = c.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            std.sys.Stdio.eprintln("sqldeck: connection '${conn_filter}' not found")
+            return 1u8
+        }
+    }
+    let res = execute_clickhouse_with_remotes(
+        chosen,
+        chosen.database,
+        sql,
+        ClickHouseUrlOpts {
+            readonly: true,
+            use_json_compact: true,
+            query_id: "",
+            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+        },
+        remotes,
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
+            return 1u8
+        }
+    }
+    let hdr: Vec<str> = []
+    for c in res.columns {
+        hdr.push(c.name.clone())
+    }
+    let out = ""
+    if !hdr.is_empty() {
+        out.push(std.text.join(hdr, "\t"))
+        out.push("\n")
+    }
+    for row in res.rows {
+        out.push(std.text.join(row, "\t"))
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+pub fn main() -> u8 {
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        http.DnsLookup,
+        http.Client.Reactor(reactor_cfg),
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        let args = std.os.args()
+
+        if args.len() >= 5 && args[0] == "--keep-tunnels" {
+            let secs = std.num.parse_u64(args[1]) catch { std.Malformed => 600, std.Overflow => 600 }
+            let tun_cmd = args[2].clone()
+            let holder = args[3].clone()
+            let ids: Vec<str> = []
+            for k in 4..args.len() {
+                ids.push(args[k].clone())
+            }
+            run_tunnel_keeper(secs, tun_cmd, holder, ids)
+            return 0u8
+        }
+
+        let app_cfg = load_app_config()
+        let ini_path = resolve_connections_path(app_cfg)
+
+        let cli_sql = ""
+        let cli_conn = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--query" || a == "-q") && i + 1 < args.len() {
+                cli_sql = args[i + 1].clone()
+                i += 2
+            } else if (a == "--conn" || a == "-c") && i + 1 < args.len() {
+                cli_conn = args[i + 1].clone()
+                i += 2
+            } else if a == "--init" {
+                let created = init_starter_config() catch {
+                    e => {
+                        std.sys.Stdio.eprintln("sqldeck --init failed: ${e}")
+                        return 1u8
+                    }
+                }
+                if created.is_empty() {
+                    let msg = "Config files already exist in ${default_config_dir()}\n"
+                    std.sys.Stdio.write_out(msg) catch { std.sys.IoError { .. } => return 1u8 }
+                } else {
+                    for p in created {
+                        std.sys.Stdio.write_out("Created: ${p}\n") catch { std.sys.IoError { .. } => return 1u8 }
+                    }
+                }
+                return 0u8
+            } else if a == "--list" {
+                let db_cfg = load_db_config(ini_path) catch {
+                    std.sys.IoError { .. } => DbConfig { connections: [], remotes: [] },
+                    std.Malformed => DbConfig { connections: [], remotes: [] },
+                }
+                for c in db_cfg.connections {
+                    let proto = if c.use_tls { "https" } else { "http" }
+                    std.sys.Stdio.write_out("${c.name}\t${c.id}\t${proto}://${c.host}:${c.port}\t${c.database}\n") catch {
+                        std.sys.IoError { .. } => return 1u8
+                    }
+                }
+                return 0u8
+            } else if a == "--remotes" {
+                let db_cfg = load_db_config(ini_path) catch {
+                    std.sys.IoError { .. } => DbConfig { connections: [], remotes: [] },
+                    std.Malformed => DbConfig { connections: [], remotes: [] },
+                }
+                for r in db_cfg.remotes {
+                    std.sys.Stdio.write_out("@${r.name}\t${r.kind}\t${remote_table_fn(r.kind)}()\t${r.remote_host}:${r.remote_port}\t${r.database}\n") catch {
+                        std.sys.IoError { .. } => return 1u8
+                    }
+                }
+                return 0u8
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("sqldeck ${APP_VERSION} (pure Blood native · keep-alive reactor)\n") catch {
+                    std.sys.IoError { .. } => return 1u8
+                }
+                return 0u8
+            } else if a == "--help" || a == "-h" {
+                let help = "sqldeck ${APP_VERSION} — Vim-native terminal SQL IDE (written in Blood)\n  sqldeck                         launch TUI\n  sqldeck --init                  create starter ~/.config/sqldeck/connections.ini (0600) & config.ini\n  sqldeck --conn NAME --query SQL run headless query (supports @conn.db.table remotes)\n  sqldeck --list                  list configured primary connections\n  sqldeck --remotes               list cross-connection @remote targets (no secrets)\n  sqldeck --version               print version\n"
+                std.sys.Stdio.write_out(help) catch { std.sys.IoError { .. } => return 1u8 }
+                return 0u8
+            } else {
+                i += 1
+            }
+        }
+
+        let db_cfg = load_db_config(ini_path) catch {
+            std.sys.IoError { .. } => DbConfig { connections: [], remotes: [] },
+            std.Malformed => DbConfig { connections: [], remotes: [] },
+        }
+        let conns = db_cfg.connections
+        let remotes = db_cfg.remotes
+
+        let tunnel_ids = tunnel_conn_ids(conns)
+        let tun_cmd = app_cfg.tunnel_command.clone()
+        let keep_secs = app_cfg.tunnel_keep_secs
+        lease_tunnels(tun_cmd, tunnel_ids)
+        defer hand_over_tunnels(tun_cmd, tunnel_ids, keep_secs)
+
+        if !cli_sql.is_empty() {
+            return run_cli_query(conns, remotes, cli_conn, cli_sql)
+        }
+
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        let home = std.sys.Env.var("HOME") ?? "."
+        let dl_dir = std.path.join(home, "Downloads")
+        let sroot = state_root_dir()
+        let first_conn = if conns.len() > 0 { conns[0].name.clone() } else { "default" }
+        let saved_tabs = load_saved_tabs(tabs_dir_for(sroot, first_conn))
+        let saved_hist = load_history_file(history_path_for(sroot))
+        let saved_recent = load_recent_targets_file(recent_targets_path_for(sroot))
+        let saved_ai_prefs = load_ai_prefs_file(ai_prefs_path_for(sroot))
+        let perm_warn = check_config_permissions(ini_path) ?? ""
+        let pid = std.os.current_pid()
+
+        let config = tui.RunConfig { title: "sqldeck", mouse: true, kitty: true, probes: true }
+        let rt = tui.Runtime.new<AppMsg>(120u16, 36u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        rt.set_ground_follow(true)
+
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker_db = wake.waker()
+        let waker_ai = wake.waker()
+        let waker_util = wake.waker()
+
+        let ui_ch = std.sync.Channel.new<AppMsg>(128)
+        defer std.sync.Channel.release(move ui_ch)
+        let ui_sink_db = ui_ch.sink()
+        let ui_sink_ai = ui_ch.sink()
+        let ui_sink_util = ui_ch.sink()
+
+        let db_ch = std.sync.Channel.new<WorkerReq>(32)
+        let ai_ch = std.sync.Channel.new<WorkerReq>(16)
+        let util_ch = std.sync.Channel.new<WorkerReq>(64)
+        let db_sink = db_ch.sink()
+        let ai_sink = ai_ch.sink()
+        let util_sink = util_ch.sink()
+
+        let state = AppState.new_with_storage(
+            move conns,
+            move remotes,
+            move app_cfg,
+            move saved_ai_prefs,
+            move cwd,
+            move sroot,
+            move saved_tabs,
+            move saved_hist,
+            move saved_recent,
+            move perm_warn,
+            pid,
+        )
+        dispatch_pending(mut state, db_sink, ai_sink, util_sink)
+
+        let status: i32 = 0
+        scope {
+            let w_db = fork { run_db_worker(db_ch, ui_sink_db, waker_db) }
+            let w_ai = fork { run_ai_worker(ai_ch, ui_sink_ai, waker_ai) }
+            let w_util = fork { run_util_worker(util_ch, ui_sink_util, waker_util, dl_dir) }
+
+            status = tui.run(
+                mut rt,
+                mut state,
+                config,
+                wake,
+                ui_ch,
+                { mut s, mut v => draw_app(mut s, mut v) },
+                { mut s, move msg =>
+                    let act = update(mut s, move msg)
+                    dispatch_pending(mut s, db_sink, ai_sink, util_sink)
+                    act
+                },
+                { mut s, ev, rx =>
+                    let act = handle_event(mut s, ev, rx)
+                    dispatch_pending(mut s, db_sink, ai_sink, util_sink)
+                    act
+                },
+            )
+            std.sync.Sink.close(db_sink)
+            std.sync.Sink.close(ai_sink)
+            std.sync.Sink.close(util_sink)
+            std.sync.Channel.close(db_ch)
+            std.sync.Channel.close(ai_ch)
+            std.sync.Channel.close(util_ch)
+            std.tasks.Task.join_ok(move w_db)
+            std.tasks.Task.join_ok(move w_ai)
+            std.tasks.Task.join_ok(move w_util)
+        }
+        std.sync.Sink.release(move db_sink)
+        std.sync.Sink.release(move ai_sink)
+        std.sync.Sink.release(move util_sink)
+        std.sync.Sink.release(move ui_sink_db)
+        std.sync.Sink.release(move ui_sink_ai)
+        std.sync.Sink.release(move ui_sink_util)
+        std.sync.Channel.release(move db_ch)
+        std.sync.Channel.release(move ai_ch)
+        std.sync.Channel.release(move util_ch)
+        if status == 0 { 0u8 } else { 1u8 }
+    }
+}

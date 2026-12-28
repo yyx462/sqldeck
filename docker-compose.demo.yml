@@ -1,0 +1,20 @@
+# 60-second local sandbox: ClickHouse + MySQL on a shared Docker network
+# Run: docker compose -f docker-compose.demo.yml up -d
+# Then connect sqldeck to http://127.0.0.1:8123 and query `@mysql-demo.demo.users`!
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+
+  mysql-demo:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: demo_password
+      MYSQL_DATABASE: demo
+    ports:
+      - "127.0.0.1:3306:3306"

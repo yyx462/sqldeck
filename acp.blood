@@ -1,0 +1,507 @@
+namespace sqldeck
+
+@derive(std.Eq)
+pub struct AcpOption {
+    pub value: str,
+    pub name: str,
+}
+
+@derive(std.Eq)
+pub struct AcpConfigCatalog {
+    pub models: Vec<AcpOption>,
+    pub efforts: Vec<AcpOption>,
+    pub default_model: str,
+    pub default_effort: str,
+}
+
+pub fn AcpConfigCatalog.empty() -> AcpConfigCatalog {
+    AcpConfigCatalog {
+        models: [],
+        efforts: [],
+        default_model: "",
+        default_effort: "",
+    }
+}
+
+@derive(std.Eq)
+pub enum AcpEvent {
+    TextChunk { text: str },
+    ThoughtChunk { text: str },
+    ToolCall { title: str },
+    PermissionReq { id_json: str, kind: str, allow_option_id: Option<str>, reject_option_id: Option<str> },
+    Response { id: u64, session_id: Option<str>, catalog: Option<AcpConfigCatalog>, error: Option<str> },
+    AgentReq { id_json: str, method: str },
+    Ignore,
+}
+
+@derive(std.Eq)
+pub enum AcpDelta {
+    Text { text: str },
+    Thought { text: str },
+    Status { text: str },
+}
+
+@derive(std.Eq, std.Show)
+pub struct AcpError {
+    pub message: str,
+}
+
+/// Splits an ACP command string like `"opencode acp"` into `(program, args)`.
+pub fn parse_acp_command(cmd_line: str) -> (str, Vec<str>) {
+    let parts: Vec<str> = []
+    for tok in cmd_line.trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            parts.push(move t)
+        }
+    }
+    if parts.is_empty() {
+        return ("opencode", ["acp"])
+    }
+    let prog = parts[0].clone()
+    let args: Vec<str> = []
+    for i in 1..parts.len() {
+        args.push(parts[i].clone())
+    }
+    (prog, args)
+}
+
+/// Compact display label for header pills (e.g. `"provider/claude-sonnet"` -> `"claude-sonnet"`).
+pub fn short_model_label(model: str) -> str {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        return "auto"
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    if last_slash is .Some(pos) && pos + 1 < trimmed.len() {
+        trimmed[(pos + 1)..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+}
+
+pub fn json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+pub fn build_init_req(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+}
+
+pub fn build_session_new_req(id: u64, cwd: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/new\",\"params\":{\"cwd\":${json_quote(cwd)},\"mcpServers\":[]}}\n"
+}
+
+pub fn build_set_config_req(id: u64, session_id: str, config_id: str, value: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${json_quote(session_id)},\"configId\":${json_quote(config_id)},\"value\":${json_quote(value)}}}\n"
+}
+
+pub fn build_prompt_req(id: u64, session_id: str, prompt: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/prompt\",\"params\":{\"sessionId\":${json_quote(session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${json_quote(prompt)}}]}}\n"
+}
+
+pub fn build_permission_reply(id_json: str, option_id: Option<str>) -> str {
+    if option_id is .Some(opt) {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_quote(opt)}}}}\n"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
+    }
+}
+
+pub fn build_unsupported_error(id_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":-32000,\"message\":\"not supported by sqldeck\"}}\n"
+}
+
+priv fn parse_config_options(rv: std.json.Value) -> Option<AcpConfigCatalog> {
+    let .Some(opts_arr) = rv.get_view("configOptions") else { return .None }
+    let models: Vec<AcpOption> = []
+    let efforts: Vec<AcpOption> = []
+    let default_model = ""
+    let default_effort = ""
+    let n = opts_arr.len()
+    let i: u64 = 0
+    while i < n {
+        if opts_arr.at_view(i) is .Some(cfg) {
+            let cid = if cfg.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let cat = if cfg.get_view("category") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let cur = if cfg.get_view("currentValue") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let is_model = cid == "model" || cat == "model"
+            let is_effort = cid == "effort" || cat == "thought_level"
+            if is_model {
+                default_model = cur
+            } else if is_effort {
+                default_effort = cur
+            }
+            if (is_model || is_effort) {
+                if cfg.get_view("options") is .Some(choices) {
+                    let m = choices.len()
+                    let j: u64 = 0
+                    while j < m {
+                        if choices.at_view(j) is .Some(ch) {
+                            let val = if ch.get_view("value") is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                            let nm_raw = if ch.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                            let nm = if nm_raw.is_empty() { val.clone() } else { nm_raw }
+                            if !val.is_empty() {
+                                if is_model {
+                                    models.push(AcpOption { value: val, name: nm })
+                                } else {
+                                    efforts.push(AcpOption { value: val, name: nm })
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if models.is_empty() && efforts.is_empty() && default_model.is_empty() && default_effort.is_empty() {
+        return .None
+    }
+    .Some(AcpConfigCatalog { models, efforts, default_model, default_effort })
+}
+
+pub fn parse_acp_line(line: str) -> AcpEvent {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .Ignore
+    }
+    let root = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return .Ignore }
+    if root.get_view("method") is .Some(meth_val) {
+        let method = meth_val.as_str() ?? ""
+        if method == "session/update" {
+            if root.get_view("params") is .Some(params) {
+                if params.get_view("update") is .Some(upd) {
+                    let kind = if upd.get_view("sessionUpdate") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                    if kind == "agent_message_chunk" {
+                        if upd.get_view("content") is .Some(c) {
+                            if c.get_view("text") is .Some(tv) {
+                                let t = tv.as_str() ?? ""
+                                if !t.is_empty() {
+                                    return .TextChunk { text: t }
+                                }
+                            }
+                        }
+                    } else if kind == "agent_thought_chunk" {
+                        if upd.get_view("content") is .Some(c) {
+                            if c.get_view("text") is .Some(tv) {
+                                let t = tv.as_str() ?? ""
+                                if !t.is_empty() {
+                                    return .ThoughtChunk { text: t }
+                                }
+                            }
+                        }
+                    } else if kind == "tool_call" {
+                        let title = if upd.get_view("title") is .Some(tv) { tv.as_str() ?? "tool" } else { "tool" }
+                        return .ToolCall { title }
+                    }
+                }
+            }
+            return .Ignore
+        }
+        let id_json = if root.get_view("id") is .Some(iv) { iv.encode() } else { "null" }
+        if method == "session/request_permission" {
+            let kind = ""
+            let allow_opt: Option<str> = .None
+            let reject_opt: Option<str> = .None
+            if root.get_view("params") is .Some(params) {
+                if params.get_view("toolCall") is .Some(tc) {
+                    if tc.get_view("kind") is .Some(kv) {
+                        kind = kv.as_str() ?? ""
+                    }
+                }
+                if params.get_view("options") is .Some(opts) {
+                    let n = opts.len()
+                    let i: u64 = 0
+                    while i < n {
+                        if opts.at_view(i) is .Some(o) {
+                            let okind = if o.get_view("kind") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                            let oid = if o.get_view("optionId") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                            if !oid.is_empty() {
+                                if (okind == "allow" || okind == "allow_once") && allow_opt.is_none() {
+                                    allow_opt = .Some(oid)
+                                } else if okind == "reject" && reject_opt.is_none() {
+                                    reject_opt = .Some(oid)
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+            return .PermissionReq { id_json, kind, allow_option_id: allow_opt, reject_option_id: reject_opt }
+        }
+        return .AgentReq { id_json, method }
+    }
+    if root.get_view("id") is .Some(id_val) {
+        if id_val.as_u64() is .Some(id_num) {
+            let err_msg: Option<str> = .None
+            if root.get_view("error") is .Some(ev) {
+                if ev.get_view("message") is .Some(mv) {
+                    err_msg = mv.as_str()
+                } else {
+                    err_msg = .Some(ev.encode())
+                }
+            }
+            let sid: Option<str> = .None
+            let catalog: Option<AcpConfigCatalog> = .None
+            if root.get_view("result") is .Some(rv) {
+                if rv.get_view("sessionId") is .Some(sv) {
+                    sid = sv.as_str()
+                }
+                catalog = parse_config_options(rv)
+            }
+            return .Response { id: id_num, session_id: sid, catalog, error: err_msg }
+        }
+    }
+    .Ignore
+}
+
+/// Extracts the last fenced ```sql ... ``` code block from an AI markdown response.
+pub fn extract_sql_block(markdown: str) -> Option<str> {
+    let lines = markdown.lines()
+    let in_block = false
+    let current = ""
+    let last_found: Option<str> = .None
+    for line in lines {
+        let trimmed = line.trim()
+        if !in_block {
+            if trimmed.starts_with("```sql") || trimmed.starts_with("```SQL") {
+                in_block = true
+                current = ""
+            }
+        } else {
+            if trimmed.starts_with("```") {
+                in_block = false
+                let cleaned = current.trim()
+                if !cleaned.is_empty() {
+                    last_found = .Some(cleaned)
+                }
+            } else {
+                if !current.is_empty() {
+                    current.push("\n")
+                }
+                current.push(line)
+            }
+        }
+    }
+    last_found
+}
+
+pub struct CopilotContext {
+    pub conn_name: str,
+    pub database: str,
+    pub editor_sql: str,
+    pub schema_hint: str,
+    pub remotes_hint: str = "",
+    pub last_error: str,
+    pub question: str,
+}
+
+pub fn build_copilot_prompt(ctx: CopilotContext) -> str {
+    let out = "You are a concise SQL copilot inside sqldeck, a Vim-native terminal SQL IDE.\n"
+    out.push("Respond with one ```sql block holding the exact ClickHouse SQL, then 1-2 short sentences explaining what to check.\n")
+    out.push("Connection: ${ctx.conn_name} (database: ${ctx.database})\n")
+    if !ctx.remotes_hint.trim().is_empty() {
+        out.push("\n${ctx.remotes_hint.trim()}\n")
+    }
+    if !ctx.schema_hint.is_empty() {
+        out.push("\nKnown schema:\n${ctx.schema_hint}\n")
+    }
+    if !ctx.editor_sql.trim().is_empty() {
+        out.push("\nCurrent editor SQL:\n```sql\n${ctx.editor_sql.trim()}\n```\n")
+    }
+    if !ctx.last_error.trim().is_empty() {
+        out.push("\nLast DB error:\n${ctx.last_error.trim()}\n")
+    }
+    out.push("\nQuestion: ${ctx.question.trim()}\n")
+    out
+}
+
+priv fn write_line(mut child: std.sys.IoChild, line: str) fails { AcpError } {
+    child.write_all(std.bytes.of_str(line).view_of()) catch {
+        e => fail AcpError { message: "ACP write failed: ${e}" }
+    }
+}
+
+priv fn drain_next_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> Option<str> fails { AcpError } {
+    let deadline = std.perf.now_ns() + timeout_ns
+    while true {
+        let view = buf.view_of()
+        let nl: Option<u64> = .None
+        let i: u64 = 0
+        while i < view.len() {
+            if view[i] == 10u8 {
+                nl = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if nl is .Some(pos) {
+            let line_str = std.text.from_utf8_slice(view[0..pos]) catch { std.Malformed => "{}" }
+            let rest_len = view.len() - (pos + 1)
+            let next_buf = std.bytes.Bytes.with_capacity(rest_len)
+            if rest_len > 0 {
+                next_buf.push_bytes(view[(pos + 1)..view.len()])
+            }
+            buf = next_buf
+            return .Some(line_str)
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            fail AcpError { message: "ACP timed out waiting for agent response" }
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 500_000_000 { 500_000_000 } else { rem }
+        let n = child.read_stdout_within(mut buf, wait_ns) catch {
+            e => fail AcpError { message: "ACP read failed: ${e}" }
+        }
+        if n == 0 {
+            let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+            if exited.is_some() {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn wait_for_response(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    want_id: u64,
+    timeout_ns: u64,
+    on_delta: (AcpDelta) -> (),
+) -> (Option<str>, Option<AcpConfigCatalog>) fails { AcpError } {
+    while true {
+        let maybe_line = drain_next_line(mut child, mut buf, timeout_ns)?
+        let .Some(line) = maybe_line else {
+            fail AcpError { message: "ACP agent exited before replying to request ${want_id}" }
+        }
+        let ev = parse_acp_line(line)
+        match ev {
+            .TextChunk { text } => on_delta(.Text { text }),
+            .ThoughtChunk { text } => on_delta(.Thought { text }),
+            .ToolCall { title } => on_delta(.Status { text: "tool: ${title}" }),
+            .PermissionReq { id_json, kind, allow_option_id, reject_option_id } => {
+                let pick = if kind == "read" { allow_option_id } else { reject_option_id }
+                write_line(mut child, build_permission_reply(id_json, pick))?
+            },
+            .AgentReq { id_json, method: _ } => {
+                write_line(mut child, build_unsupported_error(id_json))?
+            },
+            .Response { id, session_id, catalog, error } => {
+                if id == want_id {
+                    if error is .Some(emsg) {
+                        fail AcpError { message: "ACP error: ${emsg}" }
+                    }
+                    return (session_id, catalog)
+                }
+            },
+            .Ignore => (),
+        }
+    }
+    (.None, .None)
+}
+
+priv fn spawn_acp_child(cwd: str, acp_command: str) -> std.sys.IoChild needs { std.sys.Process } fails { AcpError } {
+    let (prog, args) = parse_acp_command(acp_command)
+    let cmd = std.sys.command(prog)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.cwd = cwd.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail AcpError { message: "Failed to spawn ACP command `${acp_command}`: ${e}" }
+    }
+}
+
+/// Probes the configured ACP agent via `initialize` + `session/new` to discover available models & efforts.
+pub fn probe_acp_catalog(
+    cwd: str,
+    acp_command: str,
+) -> AcpConfigCatalog needs { std.sys.Process } fails { AcpError } {
+    let child = spawn_acp_child(cwd, acp_command)?
+    let rx_buf = std.bytes.Bytes.with_capacity(8192)
+    let res: Result<AcpConfigCatalog, AcpError> = try {
+        write_line(mut child, build_init_req(1))?
+        let _ = wait_for_response(mut child, mut rx_buf, 1, 20_000_000_000, { _ => () })?
+        write_line(mut child, build_session_new_req(2, cwd))?
+        let (_, cat_opt) = wait_for_response(mut child, mut rx_buf, 2, 30_000_000_000, { _ => () })?
+        cat_opt ?? AcpConfigCatalog.empty()
+    }
+    child.close_stdin()
+    std.sys.IoChild.abort(move child)
+    res?
+}
+
+pub struct AcpRequest {
+    pub cwd: str,
+    pub acp_command: str,
+    pub model: str,
+    pub effort: str,
+    pub prompt: str,
+}
+
+/// Runs one stateless SQL copilot turn through any ACP stdio agent, streaming deltas to `on_delta`.
+pub fn ask_acp(
+    req: AcpRequest,
+    on_delta: (AcpDelta) -> (),
+) needs { std.sys.Process } fails { AcpError } {
+    let child = spawn_acp_child(req.cwd, req.acp_command)?
+    let rx_buf = std.bytes.Bytes.with_capacity(8192)
+
+    let res: Result<(), AcpError> = try {
+        on_delta(.Status { text: "ACP initialize..." })
+        write_line(mut child, build_init_req(1))?
+        let _ = wait_for_response(mut child, mut rx_buf, 1, 30_000_000_000, { _ => () })?
+
+        on_delta(.Status { text: "ACP session (${short_model_label(req.model)})..." })
+        write_line(mut child, build_session_new_req(2, req.cwd))?
+        let (sid_opt, _) = wait_for_response(mut child, mut rx_buf, 2, 60_000_000_000, { _ => () })?
+        let .Some(sid) = sid_opt else {
+            fail AcpError { message: "ACP session/new returned no sessionId" }
+        }
+
+        let req_id: u64 = 3
+        if !req.model.trim().is_empty() {
+            write_line(mut child, build_set_config_req(req_id, sid, "model", req.model.trim()))?
+            let _ = wait_for_response(mut child, mut rx_buf, req_id, 20_000_000_000, { _ => () })?
+            req_id += 1
+        }
+        if !req.effort.trim().is_empty() && req.effort.trim() != "default" {
+            write_line(mut child, build_set_config_req(req_id, sid, "effort", req.effort.trim()))?
+            let _ = wait_for_response(mut child, mut rx_buf, req_id, 20_000_000_000, { _ => () })?
+            req_id += 1
+        }
+        // Best-effort read-only plan mode (some ACP agents omit `mode` configOption).
+        let mode_res: Result<(), AcpError> = try {
+            write_line(mut child, build_set_config_req(req_id, sid, "mode", "plan"))?
+            let _ = wait_for_response(mut child, mut rx_buf, req_id, 10_000_000_000, { _ => () })?
+        }
+        if mode_res is .Err(_) {
+            on_delta(.Status { text: "ACP agent using default mode..." })
+        }
+        req_id += 1
+
+        let eff_tag = if req.effort.trim().is_empty() { "default" } else { req.effort.trim() }
+        on_delta(.Status { text: "Thinking (${short_model_label(req.model)} · ${eff_tag})..." })
+        write_line(mut child, build_prompt_req(req_id, sid, req.prompt))?
+        let _ = wait_for_response(mut child, mut rx_buf, req_id, 180_000_000_000, on_delta)?
+    }
+    child.close_stdin()
+    std.sys.IoChild.abort(move child)
+    res?
+}

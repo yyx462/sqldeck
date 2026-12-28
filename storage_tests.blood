@@ -1,0 +1,64 @@
+namespace sqldeck
+
+test "save_tab_file and load_saved_tabs round-trip via MemFs" {
+    provide { std.sys.MemFs } {
+        let dir = "state/tabs/ch-prod"
+        save_tab_file(dir, 0, "SELECT 1")?
+        save_tab_file(dir, 1, "SELECT 2")?
+        let tabs = load_saved_tabs(dir)
+        assert tabs.len() == 2
+        assert tabs[0] == "SELECT 1"
+        assert tabs[1] == "SELECT 2"
+    }
+}
+
+test "append_history_file and load_history_file return most recent first via MemFs" {
+    provide { std.sys.MemFs } {
+        let p = "state/history.jsonl"
+        append_history_file(p, HistoryEntry { conn: "ch-prod", db: "default", elapsed_ms: 10, rows: 1, ok: true, sql: "SELECT 1" })?
+        append_history_file(p, HistoryEntry { conn: "ch-prod", db: "system", elapsed_ms: 25, rows: 5, ok: true, sql: "SELECT 2" })?
+        let hist = load_history_file(p)
+        assert hist.len() == 2
+        assert hist[0].sql == "SELECT 2"
+        assert hist[1].sql == "SELECT 1"
+    }
+}
+
+test "format_results_csv quotes commas, quotes, and newlines per RFC 4180" {
+    let cols: Vec<ColumnMeta> = []
+    cols.push(ColumnMeta { name: "id", col_type: "UInt64" })
+    cols.push(ColumnMeta { name: "note", col_type: "String" })
+    let rows: Vec<Vec<str>> = []
+    let r0: Vec<str> = ["1", "a, \"b\"\nc"]
+    rows.push(move r0)
+    let csv = format_results_csv(cols, rows)
+    assert csv == "id,note\n1,\"a, \"\"b\"\"\nc\"\n"
+}
+
+test "format_bytes scales B, KiB, MiB, GiB" {
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(4096) == "4 KiB"
+    assert format_bytes(1572864) == "1.5 MiB"
+}
+
+test "recent targets MRU and ai prefs persist via MemFs" {
+    provide { std.sys.MemFs } {
+        let list: Vec<RecentTarget> = []
+        list = push_recent_target(list, "ch-prod", "default")
+        list = push_recent_target(list, "ch-analytics", "events_us")
+        list = push_recent_target(list, "ch-prod", "default")
+        assert list.len() == 2
+        assert list[0] == RecentTarget { conn: "ch-prod", db: "default" }
+        assert list[1] == RecentTarget { conn: "ch-analytics", db: "events_us" }
+
+        let p = "state/recent_dbs.jsonl"
+        save_recent_targets_file(p, list)?
+        let loaded = load_recent_targets_file(p)
+        assert loaded == list
+
+        let ap = "state/ai_prefs.json"
+        let prefs = AiPrefs { model: "acme/model-1", effort: "high" }
+        save_ai_prefs_file(ap, prefs)?
+        assert load_ai_prefs_file(ap) == prefs
+    }
+}

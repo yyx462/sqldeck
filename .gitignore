@@ -1,0 +1,7 @@
+TASK.md
+.DS_Store
+bin/sqldeck
+bin/sqldeck.new
+bin/sqltui-bin
+bin/sqltui-bin.new
+*.log

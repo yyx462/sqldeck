@@ -1,0 +1,207 @@
+namespace sqldeck
+
+test "parse_db_config parses http, https/tls, tunnel ports, and host fallbacks" {
+    let sample = """
+# comment
+[ssh:bastion]
+host = 198.51.100.10
+
+[ch-prod]
+type = clickhouse
+tunnel = ssh:bastion
+remote_host = 10.0.0.10
+remote_port = 9000
+persistent_port = 20021
+user = reader
+password = secret
+
+[mysql-app]
+type = mysql
+tunnel = ssh:bastion
+remote_host = 10.0.0.20
+remote_port = 3306
+persistent_port = 20011
+
+[ch-prod-http]
+type = clickhouse-http
+tunnel = ssh:bastion
+remote_host = 10.0.0.10
+remote_port = 8123
+persistent_port = 20081
+user = analyst
+password = pw=with=equals
+database = analytics
+
+[ch-cloud-https]
+type = clickhouse-https
+host = demo.clickhouse.cloud
+user = default
+password = env:TEST_CLOUD_PW
+database = default
+
+[ch-local]
+type = clickhouse-http
+remote_host = 10.0.0.50
+remote_port = 8124
+tls = true
+user = dev
+"""
+    let cfg = parse_db_config(sample)
+    assert cfg.connections.len() == 3
+
+    assert cfg.connections[0].id == "ch-prod-http"
+    assert cfg.connections[0].name == "ch-prod"
+    assert cfg.connections[0].kind == "clickhouse"
+    assert cfg.connections[0].host == "127.0.0.1"
+    assert cfg.connections[0].port == 20081u16
+    assert !cfg.connections[0].use_tls
+    assert cfg.connections[0].user == "analyst"
+    assert cfg.connections[0].password == "pw=with=equals"
+    assert cfg.connections[0].database == "analytics"
+    assert cfg.connections[0].has_tunnel
+
+    assert cfg.connections[1].name == "ch-cloud"
+    assert cfg.connections[1].host == "demo.clickhouse.cloud"
+    assert cfg.connections[1].port == 8443u16
+    assert cfg.connections[1].use_tls
+    assert !cfg.connections[1].has_tunnel
+
+    assert cfg.connections[2].name == "ch-local"
+    assert cfg.connections[2].host == "10.0.0.50"
+    assert cfg.connections[2].port == 8124u16
+    assert cfg.connections[2].use_tls
+    assert cfg.connections[2].database == "default"
+}
+
+test "parse_db_config extracts mysql, clickhouse, and postgresql remote targets with server-side host:port" {
+    let sample = """
+[ssh:bastion]
+host = 198.51.100.10
+
+[ch-prod]
+type = clickhouse
+tunnel = ssh:bastion
+remote_host = 10.0.0.10
+remote_port = 9000
+persistent_port = 20021
+user = ch_user
+password = ch_pw
+database = default
+
+[mysql-app]
+type = mysql
+tunnel = ssh:bastion
+remote_host = 10.0.0.20
+remote_port = 3306
+persistent_port = 20011
+user = my_user
+password = my_pw=1
+
+[mysql-rw]
+type = mysql
+tunnel = ssh:bastion
+remote_host = 10.0.0.25
+remote_port = 3306
+persistent_port = 20095
+user = rw_user
+password = rw_pw
+
+[pg-warehouse]
+type = postgres
+remote_host = 10.0.0.30
+user = pg_u
+password = pg_p
+database = warehouse
+
+[internal-http]
+type = http
+tunnel = ssh:bastion
+remote_host = 10.0.0.40
+remote_port = 9997
+
+[ch-prod-http]
+type = clickhouse-http
+tunnel = ssh:bastion
+remote_host = 10.0.0.10
+remote_port = 8123
+persistent_port = 20081
+user = ch_user
+password = ch_pw
+database = default
+
+[ch-only-http]
+type = clickhouse-http
+tunnel = ssh:bastion
+remote_host = 10.0.0.99
+remote_port = 8123
+persistent_port = 20089
+user = solo_u
+password = solo_p
+database = solo_db
+"""
+    let cfg = parse_db_config(sample)
+    assert cfg.connections.len() == 2
+    assert cfg.remotes.len() == 5
+
+    assert cfg.remotes[0].name == "ch-prod"
+    assert cfg.remotes[0].kind == "clickhouse"
+    assert cfg.remotes[0].remote_host == "10.0.0.10"
+    assert cfg.remotes[0].remote_port == 9000u16
+    assert cfg.remotes[0].database == "default"
+
+    assert cfg.remotes[1].name == "mysql-app"
+    assert cfg.remotes[1].kind == "mysql"
+    assert cfg.remotes[1].remote_host == "10.0.0.20"
+    assert cfg.remotes[1].remote_port == 3306u16
+    assert cfg.remotes[1].password == "my_pw=1"
+    assert cfg.remotes[1].database == ""
+
+    assert cfg.remotes[2].name == "mysql-rw"
+    assert cfg.remotes[2].kind == "mysql"
+    assert cfg.remotes[2].remote_host == "10.0.0.25"
+
+    assert cfg.remotes[3].name == "pg-warehouse"
+    assert cfg.remotes[3].kind == "postgresql"
+    assert cfg.remotes[3].remote_port == 5432u16
+    assert cfg.remotes[3].database == "warehouse"
+
+    assert cfg.remotes[4].name == "ch-only"
+    assert cfg.remotes[4].kind == "clickhouse"
+    assert cfg.remotes[4].remote_host == "10.0.0.99"
+    assert cfg.remotes[4].remote_port == 9000u16
+}
+
+test "parse_app_config parses paths, tunnel hook, acp command, and optional ai presets" {
+    let ini = """
+[paths]
+connections_file = ~/.config/custom/connections.ini
+
+[tunnel]
+command = my-tunnel-cli
+keep_secs = 300
+
+[ai]
+acp_command = claude-code-acp --stdio
+presets = fast=provider/mini:low, deep=provider/pro:high
+"""
+    let cfg = parse_app_config(ini)
+    assert cfg.connections_file == "~/.config/custom/connections.ini"
+    assert cfg.tunnel_command == "my-tunnel-cli"
+    assert cfg.tunnel_keep_secs == 300
+    assert cfg.acp_command == "claude-code-acp --stdio"
+    assert cfg.ai_presets.len() == 2
+    assert cfg.ai_presets[0] == AiPreset { label: "fast", model: "provider/mini", effort: "low" }
+    assert cfg.ai_presets[1] == AiPreset { label: "deep", model: "provider/pro", effort: "high" }
+}
+
+test "load_db_config reads via MemFs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.write_text("connections.ini", "[ch-dev-http]\ntype = clickhouse-http\nhost = 127.0.0.1\nport = 8123\nuser = dev\npassword = x\n")?
+            let cfg = load_db_config("connections.ini")?
+            assert cfg.connections.len() == 1
+            assert cfg.connections[0].name == "ch-dev"
+            assert cfg.connections[0].port == 8123u16
+        }
+    }
+}

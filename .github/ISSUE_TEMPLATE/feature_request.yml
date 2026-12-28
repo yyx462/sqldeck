@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose a new capability or UX improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow is painful today?
+      description: Describe the real SQL / terminal problem first before proposing an implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed UX / config / keybinding
+    validations:
+      required: false

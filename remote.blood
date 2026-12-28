@@ -1,0 +1,583 @@
+namespace sqldeck
+
+@derive(std.Eq, std.Show)
+pub struct RemoteExpandError {
+    pub message: str,
+}
+
+/// Expanded SQL ready to execute on ClickHouse, plus the targets whose credentials were injected.
+/// Intentionally omits `std.Show` so expanded passwords cannot leak via debug printing.
+@derive(std.Eq)
+pub struct ExpandedSql {
+    pub sql: str,
+    pub used_remotes: Vec<RemoteTarget>,
+}
+
+pub fn remote_addr(t: RemoteTarget) -> str {
+    "${t.remote_host}:${t.remote_port}"
+}
+
+pub fn remote_table_fn(kind: str) -> str {
+    if kind == "mysql" {
+        "mysql"
+    } else if kind == "postgresql" {
+        "postgresql"
+    } else {
+        "remote"
+    }
+}
+
+pub fn find_remote(remotes: Vec<RemoteTarget>, name: str) -> Option<RemoteTarget> {
+    for r in remotes {
+        if r.name == name || r.id == name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn available_remote_names(remotes: Vec<RemoteTarget>) -> str {
+    if remotes.is_empty() {
+        return "(none configured in connections.ini)"
+    }
+    let names: Vec<str> = []
+    for r in remotes {
+        names.push("@${r.name}")
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_sql_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_sql_ident_byte(b: u8) -> bool {
+    is_sql_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_remote_conn_byte(b: u8) -> bool {
+    is_sql_ident_byte(b) || b == 45u8
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+priv fn skip_quoted(sql: str, start: u64, quote: u8) -> u64 {
+    let n = sql.len()
+    let i = start + 1
+    while i < n {
+        let b = sql.byte(i)
+        if b == 92u8 && quote != 96u8 && i + 1 < n {
+            i += 2
+            continue
+        }
+        i += 1
+        if b == quote {
+            if i < n && sql.byte(i) == quote {
+                i += 1
+                continue
+            }
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_block_comment(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 2
+    while i + 1 < n {
+        if sql.byte(i) == 42u8 && sql.byte(i + 1) == 47u8 {
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn read_ident_or_backtick(sql: str, pos: u64) -> Option<(str, u64)> {
+    let n = sql.len()
+    if pos >= n {
+        return .None
+    }
+    if sql.byte(pos) == 96u8 {
+        let out = std.bytes.Bytes.with_capacity(16)
+        let i = pos + 1
+        while i < n {
+            let b = sql.byte(i)
+            if b == 96u8 {
+                if i + 1 < n && sql.byte(i + 1) == 96u8 {
+                    out.push_byte(96u8)
+                    i += 2
+                    continue
+                }
+                let s = out.to_str() catch { std.Malformed => return .None }
+                if s.is_empty() {
+                    return .None
+                }
+                return .Some((s, i + 1))
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return .None
+    }
+    if !is_sql_ident_byte(sql.byte(pos)) {
+        return .None
+    }
+    let i = pos + 1
+    while i < n && is_sql_ident_byte(sql.byte(i)) {
+        i += 1
+    }
+    .Some((sql[pos..i].clone(), i))
+}
+
+priv fn parse_fn_args(sql: str, open_paren: u64) -> Option<(Vec<str>, u64)> {
+    let n = sql.len()
+    if open_paren >= n || sql.byte(open_paren) != 40u8 {
+        return .None
+    }
+    let args: Vec<str> = []
+    let depth: u64 = 1
+    let arg_start = open_paren + 1
+    let i = open_paren + 1
+    while i < n {
+        let b = sql.byte(i)
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            i = skip_quoted(sql, i, b)
+            continue
+        }
+        if b == 45u8 && i + 1 < n && sql.byte(i + 1) == 45u8 {
+            i += 2
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && sql.byte(i + 1) == 42u8 {
+            i = skip_block_comment(sql, i)
+            continue
+        }
+        if b == 40u8 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == 41u8 {
+            depth -= 1
+            if depth == 0 {
+                args.push(sql[arg_start..i].clone())
+                return .Some((args, i + 1))
+            }
+            i += 1
+            continue
+        }
+        if b == 44u8 && depth == 1 {
+            args.push(sql[arg_start..i].clone())
+            arg_start = i + 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_supported_remote_fn(upper_fn: str) -> bool {
+    upper_fn == "MYSQL" || upper_fn == "REMOTE" || upper_fn == "REMOTESECURE" || upper_fn == "POSTGRESQL"
+}
+
+priv fn check_fn_kind_compat(fn_name: str, upper_fn: str, target: RemoteTarget) fails { RemoteExpandError } {
+    let ok = if upper_fn == "MYSQL" {
+        target.kind == "mysql"
+    } else if upper_fn == "POSTGRESQL" {
+        target.kind == "postgresql"
+    } else {
+        target.kind == "clickhouse"
+    }
+    if !ok {
+        let right_fn = remote_table_fn(target.kind)
+        fail RemoteExpandError {
+            message: "Remote '@${target.name}' is ${target.kind} (port ${target.remote_port}), not compatible with ${fn_name}(); use ${right_fn}(@${target.name}, ...) or @${target.name}.<db>.<table>",
+        }
+    }
+}
+
+priv fn record_used(mut used: Vec<RemoteTarget>, target: RemoteTarget) {
+    for u in used {
+        if u.name == target.name {
+            return
+        }
+    }
+    used.push(target.clone())
+}
+
+priv fn format_expanded_table_fn(target: RemoteTarget, database: str, table: str) -> str {
+    let fn_name = remote_table_fn(target.kind)
+    let addr = escape_sql_str(remote_addr(target))
+    let db = escape_sql_str(database)
+    let tbl = escape_sql_str(table)
+    let u = escape_sql_str(target.user)
+    let p = escape_sql_str(target.password)
+    "${fn_name}('${addr}', '${db}', '${tbl}', '${u}', '${p}')"
+}
+
+priv fn expand_inner(
+    sql: str,
+    remotes: Vec<RemoteTarget>,
+    mut used: Vec<RemoteTarget>,
+) -> str fails { RemoteExpandError } {
+    let out = ""
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        // Quoted literals / identifiers are copied verbatim.
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            let end = skip_quoted(sql, i, b)
+            out.push(sql[i..end].clone())
+            i = end
+            continue
+        }
+        // Line comment -- ...
+        if b == 45u8 && i + 1 < n && sql.byte(i + 1) == 45u8 {
+            let start = i
+            i += 2
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1
+            }
+            out.push(sql[start..i].clone())
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47u8 && i + 1 < n && sql.byte(i + 1) == 42u8 {
+            let end = skip_block_comment(sql, i)
+            out.push(sql[i..end].clone())
+            i = end
+            continue
+        }
+        // Form 2: mysql(@conn, 'db', 'table') / remote(@conn, ...) / postgresql(@conn, ...)
+        if is_sql_ident_start(b) && (i == 0 || !is_sql_ident_byte(sql.byte(i - 1))) {
+            let id_end = i + 1
+            while id_end < n && is_sql_ident_byte(sql.byte(id_end)) {
+                id_end += 1
+            }
+            let ident = sql[i..id_end].clone()
+            let upper = ascii_upper(ident)
+            if is_supported_remote_fn(upper) {
+                let ws = id_end
+                while ws < n && is_ascii_ws(sql.byte(ws)) {
+                    ws += 1
+                }
+                if ws < n && sql.byte(ws) == 40u8 {
+                    let arg0_pos = ws + 1
+                    while arg0_pos < n && is_ascii_ws(sql.byte(arg0_pos)) {
+                        arg0_pos += 1
+                    }
+                    if arg0_pos < n && sql.byte(arg0_pos) == 64u8 {
+                        let parsed = parse_fn_args(sql, ws)
+                        let .Some((raw_args, after_paren)) = parsed else {
+                            fail RemoteExpandError { message: "Unclosed '${ident}(@...' call" }
+                        }
+                        let first = raw_args[0].trim()
+                        if first.len() <= 1 || first.contains(".") {
+                            fail RemoteExpandError {
+                                message: "First argument to ${ident}() must be @<conn>, got '${first}'",
+                            }
+                        }
+                        let conn_name = first[1..first.len()].clone()
+                        let target_opt = find_remote(remotes, conn_name)
+                        let .Some(target) = target_opt else {
+                            fail RemoteExpandError {
+                                message: "Unknown remote '@${conn_name}'. Available: ${available_remote_names(remotes)}",
+                            }
+                        }
+                        check_fn_kind_compat(ident, upper, target)?
+                        let min_args: u64 = if upper == "MYSQL" || upper == "POSTGRESQL" { 3 } else { 2 }
+                        if raw_args.len() < min_args {
+                            fail RemoteExpandError {
+                                message: "${ident}(@${conn_name}, ...) expects at least ${min_args} arguments",
+                            }
+                        }
+                        let cred_after: u64 = if (upper == "REMOTE" || upper == "REMOTESECURE") && raw_args.len() == 2 {
+                            1
+                        } else {
+                            2
+                        }
+                        record_used(mut used, target)
+                        let rebuilt: Vec<str> = []
+                        rebuilt.push("'${escape_sql_str(remote_addr(target))}'")
+                        let k: u64 = 1
+                        while k < raw_args.len() {
+                            let expanded_arg = expand_inner(raw_args[k].trim(), remotes, mut used)?
+                            rebuilt.push(move expanded_arg)
+                            if k == cred_after {
+                                rebuilt.push("'${escape_sql_str(target.user)}'")
+                                rebuilt.push("'${escape_sql_str(target.password)}'")
+                            }
+                            k += 1
+                        }
+                        out.push("${ident}(${std.text.join(rebuilt, ", ")})")
+                        i = after_paren
+                        continue
+                    }
+                }
+            }
+            out.push(ident)
+            i = id_end
+            continue
+        }
+        // Form 1: @<conn>.<db>.<table> or @<conn>.<table>
+        if b == 64u8 && (i == 0 || !is_sql_ident_byte(sql.byte(i - 1))) {
+            let c_start = i + 1
+            if c_start < n && is_sql_ident_byte(sql.byte(c_start)) {
+                let c_end = c_start + 1
+                while c_end < n && is_remote_conn_byte(sql.byte(c_end)) {
+                    c_end += 1
+                }
+                while c_end > c_start && sql.byte(c_end - 1) == 45u8 {
+                    c_end -= 1
+                }
+                let conn_name = sql[c_start..c_end].clone()
+                if c_end < n && sql.byte(c_end) == 46u8 {
+                    if read_ident_or_backtick(sql, c_end + 1) is .Some((seg1, pos1)) {
+                        let db = ""
+                        let tbl = seg1
+                        let end_pos = pos1
+                        if pos1 < n && sql.byte(pos1) == 46u8 {
+                            if read_ident_or_backtick(sql, pos1 + 1) is .Some((seg2, pos2)) {
+                                db = tbl
+                                tbl = seg2
+                                end_pos = pos2
+                            }
+                        }
+                        let target_opt = find_remote(remotes, conn_name)
+                        let .Some(target) = target_opt else {
+                            fail RemoteExpandError {
+                                message: "Unknown remote '@${conn_name}'. Available: ${available_remote_names(remotes)}",
+                            }
+                        }
+                        let final_db = if !db.is_empty() { db } else { target.database.clone() }
+                        if final_db.is_empty() {
+                            fail RemoteExpandError {
+                                message: "Remote '@${target.name}' has no default database configured; use @${target.name}.<database>.${tbl}",
+                            }
+                        }
+                        record_used(mut used, target)
+                        out.push(format_expanded_table_fn(target, final_db, tbl))
+                        i = end_pos
+                        continue
+                    }
+                }
+                if find_remote(remotes, conn_name) is .Some(target) {
+                    let fn_hint = remote_table_fn(target.kind)
+                    fail RemoteExpandError {
+                        message: "Incomplete remote reference '@${conn_name}'; use @${conn_name}.<database>.<table> or ${fn_hint}(@${conn_name}, '<db>', '<table>')",
+                    }
+                }
+            }
+        }
+        let dec = std.text.decode_char(sql, i)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        out.push(sql[i..(i + step)].clone())
+        i += step
+    }
+    out
+}
+
+/// Expands `@conn.db.table`, `@conn.table`, and `mysql/remote/postgresql(@conn, ...)` macros
+/// using server-side addresses and credentials from `db.ini`.
+pub fn expand_remote_sql(sql: str, remotes: Vec<RemoteTarget>) -> ExpandedSql fails { RemoteExpandError } {
+    let used: Vec<RemoteTarget> = []
+    let expanded = expand_inner(sql, remotes, mut used)?
+    ExpandedSql { sql: expanded, used_remotes: used }
+}
+
+/// Scrubs any injected remote passwords from ClickHouse error messages or EXPLAIN output.
+pub fn redact_remote_secrets(text: str, remotes: Vec<RemoteTarget>) -> str {
+    let out = text.clone()
+    for r in remotes {
+        if !r.password.is_empty() {
+            let quoted_esc = "'${escape_sql_str(r.password)}'"
+            out = out.replace(quoted_esc, "'***'")
+            if r.password.len() >= 4 {
+                out = out.replace(r.password, "***")
+            }
+        }
+    }
+    out
+}
+
+/// Formats configured remote targets for the AI copilot prompt (NEVER includes host, port, user, or password).
+pub fn format_remotes_for_ai(remotes: Vec<RemoteTarget>) -> str {
+    if remotes.is_empty() {
+        return ""
+    }
+    let out = "Available cross-connection remotes (sqldeck auto-injects host/user/password at execution time — NEVER emit credentials or password placeholders):\n"
+    for r in remotes {
+        if !r.database.is_empty() {
+            out.push("  @${r.name} (${r.kind}, default db: ${r.database})\n")
+        } else {
+            out.push("  @${r.name} (${r.kind})\n")
+        }
+    }
+    out.push("Syntax: use @<conn>.<db>.<table> in FROM/JOIN (auto-expands to mysql()/remote()/postgresql()), or mysql(@<conn>, 'db', 'table') / remote(@<conn>, 'db', 'table').\n")
+    out
+}
+
+/// Returns the editor insert snippet for a remote target (`@name.db.` or `@name.`).
+pub fn remote_insert_snippet(t: RemoteTarget) -> str {
+    if !t.database.is_empty() {
+        "@${t.name}.${t.database}."
+    } else {
+        "@${t.name}."
+    }
+}
+
+/// Generates a read-only discovery query to list databases & tables on a remote target.
+pub fn build_remote_discovery_sql(t: RemoteTarget) -> str {
+    if t.kind == "mysql" {
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_ROWS\nFROM @${t.name}.information_schema.TABLES\nWHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')\nORDER BY TABLE_SCHEMA, TABLE_NAME\nLIMIT 100"
+    } else if t.kind == "postgresql" {
+        "SELECT table_schema, table_name\nFROM @${t.name}.information_schema.tables\nWHERE table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name\nLIMIT 100"
+    } else {
+        "SELECT database, name, engine, coalesce(total_rows, 0) AS total_rows\nFROM @${t.name}.system.tables\nWHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')\nORDER BY database, name\nLIMIT 100"
+    }
+}
+
+/// Returns true when `sql` is a single read-only query (`SELECT`, `WITH`, `EXPLAIN`, `DESCRIBE`, `DESC`, `SHOW`, `EXISTS`).
+pub fn is_readonly_sql(sql: str) -> bool {
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if b == 45u8 && i + 1 < n && sql.byte(i + 1) == 45u8 {
+            i += 2
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && sql.byte(i + 1) == 42u8 {
+            i = skip_block_comment(sql, i)
+            continue
+        }
+        break
+    }
+    if i >= n || !is_sql_ident_start(sql.byte(i)) {
+        return false
+    }
+    let end = i + 1
+    while end < n && is_sql_ident_byte(sql.byte(end)) {
+        end += 1
+    }
+    let kw = ascii_upper(sql[i..end].clone())
+    let ok_kw = kw == "SELECT" || kw == "WITH" || kw == "EXPLAIN"
+        || kw == "DESCRIBE" || kw == "DESC" || kw == "SHOW" || kw == "EXISTS"
+    if !ok_kw {
+        return false
+    }
+    // Reject multi-statement payloads (anything non-ws/non-comment after a top-level ';')
+    let j = end
+    let seen_semi = false
+    while j < n {
+        let b = sql.byte(j)
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            if seen_semi { return false }
+            j = skip_quoted(sql, j, b)
+            continue
+        }
+        if b == 45u8 && j + 1 < n && sql.byte(j + 1) == 45u8 {
+            j += 2
+            while j < n && sql.byte(j) != 10u8 {
+                j += 1
+            }
+            continue
+        }
+        if b == 47u8 && j + 1 < n && sql.byte(j + 1) == 42u8 {
+            j = skip_block_comment(sql, j)
+            continue
+        }
+        if b == 59u8 {
+            seen_semi = true
+            j += 1
+            continue
+        }
+        if seen_semi && !is_ascii_ws(b) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+/// Single execution boundary: expands remote macros, runs on ClickHouse, and scrubs secrets on error.
+/// ClickHouse rejects external table functions (`mysql()`, `remote()`, `postgresql()`) when HTTP
+/// `readonly=1` is set, so when remote macros are used in RO mode we validate `is_readonly_sql`
+/// client-side and omit `&readonly=1` for read-only statements.
+pub fn execute_clickhouse_with_remotes(
+    conn: Connection,
+    database: str,
+    sql: str,
+    opts: ClickHouseUrlOpts,
+    remotes: Vec<RemoteTarget>,
+) -> QueryResult needs { http.Client } fails { DbError } {
+    let expanded = expand_remote_sql(sql, remotes) catch {
+        e => fail DbError { message: e.message, status: 0u16 }
+    }
+    let effective_opts = opts.clone()
+    if !expanded.used_remotes.is_empty() && opts.readonly {
+        if !is_readonly_sql(sql) {
+            fail DbError {
+                message: "Read-only mode blocks write statement with remote targets (press Space q w for RW)",
+                status: 0u16,
+            }
+        }
+        effective_opts.readonly = false
+    }
+    execute_clickhouse_with_opts(conn, database, expanded.sql, effective_opts) catch {
+        e => fail DbError {
+            message: redact_remote_secrets(e.message, expanded.used_remotes),
+            status: e.status,
+        }
+    }
+}
+
+/// Single EXPLAIN boundary: expands remote macros, runs EXPLAIN indexes = 1, and scrubs secrets.
+pub fn explain_clickhouse_with_remotes(
+    conn: Connection,
+    database: str,
+    sql: str,
+    remotes: Vec<RemoteTarget>,
+) -> str needs { http.Client } fails { DbError } {
+    let expanded = expand_remote_sql(sql, remotes) catch {
+        e => fail DbError { message: e.message, status: 0u16 }
+    }
+    let plan = explain_clickhouse_with_readonly(conn, database, expanded.sql, expanded.used_remotes.is_empty()) catch {
+        e => fail DbError {
+            message: redact_remote_secrets(e.message, expanded.used_remotes),
+            status: e.status,
+        }
+    }
+    redact_remote_secrets(plan, expanded.used_remotes)
+}

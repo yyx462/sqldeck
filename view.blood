@@ -1,0 +1,1458 @@
+namespace sqldeck
+
+priv fn pane_border_color(th: tui.Theme, focused: bool) -> tui.Color {
+    if focused { th.border_focus } else { th.border }
+}
+
+/// Mouse-clickable pill with hover highlight that never steals keyboard focus.
+priv fn pill(
+    mut v: tui.View<AppMsg>,
+    key: str,
+    label: str,
+    move msg: AppMsg,
+    fg: tui.Color,
+    bg: tui.Color,
+    bold: bool,
+) {
+    let th = v.theme()
+    v.box_keyed(
+        key,
+        background: bg,
+        hover_background: th.selected,
+        padding: .x(1),
+        height: .fixed(1),
+    ) { mut v =>
+        v.text(label, foreground: fg, bold: bold)
+    }
+    v.on_click(move msg)
+}
+
+priv fn key_tag(mut v: tui.View<AppMsg>, tag: str) {
+    let th = v.theme()
+    v.text("[${tag}]", foreground: th.faint.foreground, dim: true)
+}
+
+priv fn sql_tok_style(th: tui.Theme, kind: SqlTokKind) -> tui.Style {
+    match kind {
+        .Keyword => tui.Style { foreground: th.accent.foreground, bold: true },
+        .StrLit => tui.Style { foreground: th.ok.foreground },
+        .Number => tui.Style { foreground: th.warn.foreground },
+        .Func => tui.Style { foreground: th.link.foreground },
+        .Comment => tui.Style { foreground: th.faint.foreground, italic: true },
+        .Remote => tui.Style { foreground: th.warn.foreground, bold: true },
+    }
+}
+
+/// Renders a multiline Vim-aware input with SQL syntax highlighting (`highlight_sql`)
+/// and a guaranteed visible cursor in BOTH NORMAL and INSERT modes.
+priv fn draw_vim_input(
+    mut v: tui.View<AppMsg>,
+    key: str,
+    mut state: tui.TextInputState,
+    focused: bool,
+    is_insert: bool,
+    highlight_sql: bool,
+    placeholder: str,
+    height: tui.Sizing,
+    border: tui.Border,
+    border_color: tui.Color,
+) {
+    let th = v.theme()
+    let raw = state.text()
+    let caret = state.caret()
+    let (ccol, crow) = state.cursor_coords()
+
+    if !focused && raw.is_empty() {
+        v.input_box(
+            key,
+            placeholder,
+            width: .Fill,
+            height: height,
+            border: border,
+            border_color: border_color,
+            background: th.sunken,
+            foreground: th.text.foreground,
+            placeholder_color: th.faint.foreground,
+            multiline: true,
+            is_placeholder: true,
+            disabled: true,
+        )
+        return
+    }
+
+    if !focused {
+        v.input_box(
+            key,
+            raw,
+            width: .Fill,
+            height: height,
+            border: border,
+            border_color: border_color,
+            background: th.sunken,
+            foreground: th.text.foreground,
+            placeholder_color: th.faint.foreground,
+            multiline: true,
+            is_placeholder: false,
+            disabled: true,
+        )
+        if highlight_sql {
+            let toks = tokenize_sql(raw)
+            for tok in toks {
+                v.input_span(tok.off, tok.len, sql_tok_style(th, tok.kind))
+            }
+        }
+        return
+    }
+
+    let clamped = if caret <= raw.len() { caret } else { raw.len() }
+    let at_eol_or_eof = clamped == raw.len() || raw.byte(clamped) == 10u8
+    let display = if at_eol_or_eof {
+        let head = if clamped > 0 { raw[0..clamped].clone() } else { "" }
+        let tail = if clamped < raw.len() { raw[clamped..raw.len()].clone() } else { "" }
+        "${head} ${tail}"
+    } else {
+        raw.clone()
+    }
+    let span_len: u64 = if at_eol_or_eof {
+        1
+    } else {
+        let dec = std.text.decode_char(display, clamped)
+        if dec.len > 0 { dec.len } else { 1 }
+    }
+    let scroll_y = if crow >= 7 { (crow - 6).to_u32() } else { 0u32 }
+
+    v.input_box(
+        key,
+        display,
+        width: .Fill,
+        height: height,
+        border: border,
+        border_color: border_color,
+        background: th.sunken,
+        foreground: th.text.foreground,
+        placeholder_color: th.faint.foreground,
+        cursor_col: ccol.to_u32(),
+        cursor_row: crow.to_u32(),
+        scroll_y: scroll_y,
+        multiline: true,
+        is_placeholder: false,
+        disabled: false,
+    )
+    let cursor_style = if is_insert {
+        tui.Style {
+            foreground: th.ok.foreground,
+            reverse: true,
+            underline: true,
+        }
+    } else {
+        tui.Style {
+            foreground: th.accent.foreground,
+            reverse: true,
+            bold: true,
+        }
+    }
+    let cur_start = clamped.to_u32()
+    let cur_end = cur_start + span_len.to_u32()
+    if highlight_sql {
+        let toks = tokenize_sql(display)
+        let cursor_emitted = false
+        for tok in toks {
+            let t_start = tok.off
+            let t_end = tok.off + tok.len
+            if !cursor_emitted && cur_end <= t_start {
+                v.input_span(cur_start, span_len.to_u32(), cursor_style)
+                cursor_emitted = true
+            }
+            if t_end <= cur_start || t_start >= cur_end {
+                v.input_span(t_start, tok.len, sql_tok_style(th, tok.kind))
+            } else {
+                // Split token around cursor so spans stay ordered and cursor always wins!
+                if t_start < cur_start {
+                    v.input_span(t_start, cur_start - t_start, sql_tok_style(th, tok.kind))
+                }
+                if !cursor_emitted {
+                    v.input_span(cur_start, span_len.to_u32(), cursor_style)
+                    cursor_emitted = true
+                }
+                if t_end > cur_end {
+                    v.input_span(cur_end, t_end - cur_end, sql_tok_style(th, tok.kind))
+                }
+            }
+        }
+        if !cursor_emitted {
+            v.input_span(cur_start, span_len.to_u32(), cursor_style)
+        }
+    } else {
+        v.input_span(cur_start, span_len.to_u32(), cursor_style)
+    }
+}
+
+priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
+    let th = v.theme()
+    v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
+        v.text("SQLDECK", foreground: th.accent.foreground, bold: true)
+        key_tag(mut v, "c")
+        let n = s.connections.len()
+        if n == 0 {
+            v.text("(no connections — run: sqldeck --init)", foreground: th.warn.foreground)
+        } else {
+            for i in 0..n {
+                let conn = s.connections[i]
+                let active = i == s.active_conn
+                let label = if active { "[${conn.name}]" } else { conn.name.clone() }
+                let fg = if active { th.accent.foreground } else { th.quiet.foreground }
+                let bg = if active { th.selected } else { th.sunken }
+                pill(mut v, "conn-${i}", label, .SelectConn { idx: i }, fg, bg, active)
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        if s.zoom_pane.is_some() {
+            pill(mut v, "btn-zoom", "ZOOM[z]", .ToggleZoom, th.warn.foreground, th.raised, true)
+        }
+        pill(mut v, "btn-remotes", "@Rem[cr]", .OpenRemotesPicker, th.warn.foreground, th.raised, false)
+        pill(mut v, "btn-recent", "Jump[o]", .OpenRecentPicker, th.accent.foreground, th.raised, false)
+        pill(mut v, "btn-hist", "Hist[h]", .OpenHistory, th.quiet.foreground, th.raised, false)
+        let ro_label = if s.readonly { "RO[qw]" } else { "RW[qw]" }
+        let ro_fg = if s.readonly { th.ok.foreground } else { th.warn.foreground }
+        pill(mut v, "btn-ro", ro_label, .ToggleReadonly, ro_fg, th.raised, true)
+        pill(mut v, "btn-model", "AI:${s.ai_model_badge()}[am]", .OpenAiModelPicker, th.accent.foreground, th.raised, false)
+        pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}[ae]", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
+        pill(mut v, "btn-theme", "${s.theme_label()}[t]", .ToggleTheme, th.quiet.foreground, th.raised, false)
+        pill(mut v, "btn-help", "?", .ToggleHelp, th.quiet.foreground, th.raised, false)
+    }
+}
+
+priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
+    let th = v.theme()
+    let focused = s.focus == .Schema
+    let vis_tables = s.visible_tables()
+    let w: tui.Sizing = if full_width { .Fill } else { .fixed(s.schema_width) }
+    v.col_keyed(
+        "pane-schema",
+        width: w,
+        height: .Fill,
+        border: .Rounded,
+        border_color: pane_border_color(th, focused),
+        background: th.base,
+        padding: .x(1),
+        gap: 0,
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("SCHEMA", foreground: if focused { th.accent.foreground } else { th.title.foreground }, bold: true)
+            key_tag(mut v, "dd")
+            v.spacer(.Fill, .fixed(1))
+            let db_badge = if s.databases.len() > 1 { "${s.active_db}(${s.databases.len()})[db]" } else { "${s.active_db}[db]" }
+            pill(mut v, "btn-db-pick", db_badge, .OpenDbPicker, th.accent.foreground, th.raised, false)
+        }
+        v.on_click(.FocusPane { pane: .Schema, insert: false })
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: if s.schema_filtering { th.accent.foreground } else { th.faint.foreground }, bold: s.schema_filtering)
+            tui.text_input_themed(
+                mut v,
+                "schema-filter",
+                mut s.schema_filter,
+                "[/] grep · i card",
+                width: .Fill,
+                height: .fixed(1),
+                background: if s.schema_filtering { th.raised } else { th.sunken },
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+                disabled: !s.schema_filtering,
+            )
+            v.on_click(.StartSchemaFilter)
+            if !s.schema_filter.is_empty() {
+                pill(mut v, "btn-clear-filter", "x", .ClearSchemaFilter, th.warn.foreground, th.raised, false)
+            }
+        }
+        v.divider()
+        if s.schema_loading {
+            v.text("Loading tables...", foreground: th.quiet.foreground, dim: true)
+        } else if vis_tables.is_empty() {
+            let empty_msg = if s.schema_filter.is_empty() { "(no tables)" } else { "(no match)" }
+            v.text(empty_msg, foreground: th.faint.foreground, dim: true)
+        } else {
+            v.scroll("schema-scroll", width: .Fill, height: .Fill, offset_y: s.schema_scroll) { mut v =>
+                let n = vis_tables.len()
+                let show_n = if n > 100 { 100 } else { n }
+                for i in 0..show_n {
+                    let t = vis_tables[i]
+                    let sel = i == s.selected_table
+                    let fg = if sel { th.accent.foreground } else { th.text.foreground }
+                    let bg = if sel { th.selected } else { th.base }
+                    v.row_keyed(
+                        "tbl-${i}",
+                        width: .Fill,
+                        height: .fixed(1),
+                        background: bg,
+                        hover_background: th.selected,
+                    ) { mut v =>
+                        v.text("${t.name} (${t.total_rows})", width: .Fill, foreground: fg, bold: sel)
+                    }
+                    v.on_click(.SelectTableByName { database: t.database.clone(), name: t.name.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool) {
+    let th = v.theme()
+    let focused = s.focus == .Editor
+    let (ccol, crow) = s.editor.cursor_coords()
+    let h: tui.Sizing = if full_height { .Fill } else { .fixed(s.editor_height) }
+    v.col_keyed(
+        "pane-editor",
+        width: .Fill,
+        height: h,
+        border: .Rounded,
+        border_color: pane_border_color(th, focused),
+        background: th.base,
+        padding: .x(1),
+        gap: 0,
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            let mode_tag = if s.editor_insert { "INSERT" } else { "NORMAL" }
+            let title = if focused { "EDITOR ${mode_tag}" } else { "EDITOR" }
+            let title_fg = if focused && s.editor_insert {
+                th.ok.foreground
+            } else if focused {
+                th.accent.foreground
+            } else {
+                th.title.foreground
+            }
+            v.text(title, foreground: title_fg, bold: true)
+            key_tag(mut v, "e")
+            v.text("${crow + 1}:${ccol + 1}", foreground: th.faint.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            if s.query_running {
+                pill(mut v, "btn-cancel", "Stop ^C", .CancelRunningQuery, th.danger.foreground, th.raised, true)
+            } else {
+                pill(mut v, "btn-run", "Run[qr]", .RunQuery, th.ok.foreground, th.raised, true)
+            }
+            pill(mut v, "btn-explain", "Exp[qe]", .ExplainEditorSql, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-clear-sql", "Clr[qc]", .ClearEditor, th.quiet.foreground, th.raised, false)
+        }
+        v.on_click(.FocusPane { pane: .Editor, insert: false })
+        // Multi-tab strip
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.sunken) { mut v =>
+            let nt = s.tabs.len()
+            for i in 0..nt {
+                let act = i == s.active_tab
+                let tlbl = if act { "T${i + 1}*" } else { "T${i + 1}" }
+                pill(
+                    mut v,
+                    "tab-${i}",
+                    tlbl,
+                    .SelectTab { idx: i },
+                    if act { th.accent.foreground } else { th.quiet.foreground },
+                    if act { th.selected } else { th.sunken },
+                    act,
+                )
+            }
+            pill(mut v, "tab-add", "+[bn]", .NewTab, th.faint.foreground, th.sunken, false)
+            pill(mut v, "tab-del", "-[bx]", .CloseTab, th.faint.foreground, th.sunken, false)
+            v.spacer(.Fill, .fixed(1))
+            if !s.ac_candidates.is_empty() {
+                let idx = if s.ac_selected < s.ac_candidates.len() { s.ac_selected } else { 0 }
+                v.text(
+                    "Tab:${s.ac_candidates[idx]} (${idx + 1}/${s.ac_candidates.len()})",
+                    foreground: th.ok.foreground,
+                    bold: true,
+                )
+            }
+        }
+        v.divider()
+        draw_vim_input(
+            mut v,
+            "sql-input",
+            mut s.editor,
+            focused,
+            s.editor_insert,
+            true,
+            "Press i to edit (Tab autocomplete) · F5 run · Space leader",
+            .Fill,
+            .None,
+            th.border,
+        )
+        v.on_click(.FocusPane { pane: .Editor, insert: true })
+    }
+}
+
+priv fn compute_col_widths(
+    s: AppState,
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<str>>,
+    c_start: u64,
+    c_end: u64,
+    r_start: u64,
+    r_end: u64,
+) -> Vec<u16> {
+    let widths: Vec<u16> = []
+    let c = c_start
+    while c < c_end {
+        let expanded = s.is_col_expanded(c)
+        let max_cap: u64 = if expanded { 80 } else { 24 }
+        let hdr_len = columns[c].name.len() + (if expanded { 2 } else { 0 })
+        let best = hdr_len
+        let r = r_start
+        while r < r_end {
+            if c < rows[r].len() {
+                let l = rows[r][c].len()
+                if l > best { best = l }
+            }
+            r += 1
+        }
+        let clamped = if best < 4 { 4 } else if best > max_cap { max_cap } else { best }
+        widths.push(clamped.to_u16())
+        c += 1
+    }
+    widths
+}
+
+priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
+    let th = v.theme()
+    let focused = s.focus == .Results
+    let vis_rows = s.visible_result_rows()
+    v.col_keyed(
+        "pane-results",
+        width: .Fill,
+        height: .Fill,
+        border: .Rounded,
+        border_color: pane_border_color(th, focused),
+        background: th.base,
+        padding: .x(1),
+        gap: 0,
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("RESULTS", foreground: if focused { th.accent.foreground } else { th.title.foreground }, bold: true)
+            key_tag(mut v, "r")
+            if s.result_visual_bounds() is .Some((r_lo, r_hi, c_lo, c_hi)) {
+                let nr = (r_hi - r_lo) + 1
+                let nc = (c_hi - c_lo) + 1
+                let vtag = if s.res_visual == .Line { "V-LINE ${nr}r" } else { "VISUAL ${nr}x${nc}" }
+                v.text(vtag, foreground: th.warn.foreground, bold: true)
+            } else if s.result is .Some(res) {
+                let count_str = if s.res_filter.is_empty() {
+                    res.summary.clone()
+                } else {
+                    "${vis_rows.len()}/${res.rows.len()} rows"
+                }
+                v.text(count_str, foreground: th.quiet.foreground)
+            }
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "btn-copy-cell", "Cell[y]", .CopyCell, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-copy-row", "Row[yy]", .CopyRow, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-export-csv", "CSV[yf]", .ExportCsvAction, th.quiet.foreground, th.raised, false)
+        }
+        v.on_click(.FocusPane { pane: .Results, insert: false })
+        if s.visual_selection_stats() is .Some(stats) {
+            v.text(format_selection_stats(stats), width: .Fill, foreground: th.ok.foreground, bold: true)
+        } else {
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                v.text("/", foreground: if s.res_filtering { th.accent.foreground } else { th.faint.foreground }, bold: s.res_filtering)
+                tui.text_input_themed(
+                    mut v,
+                    "res-filter",
+                    mut s.res_filter,
+                    "[/] grep · Enter cell · a arr · w/e",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if s.res_filtering { th.raised } else { th.sunken },
+                    foreground: th.text.foreground,
+                    placeholder_color: th.faint.foreground,
+                    disabled: !s.res_filtering,
+                )
+                v.on_click(.StartResultFilter)
+                if !s.res_filter.is_empty() {
+                    pill(mut v, "btn-clear-res-filter", "x", .ClearResultFilter, th.warn.foreground, th.raised, false)
+                }
+            }
+        }
+        v.divider()
+        if !s.last_error.is_empty() {
+            v.text(s.last_error, width: .Fill, foreground: th.danger.foreground, wrap: true)
+        } else if s.result is .Some(res) {
+            if res.columns.is_empty() {
+                v.text("Query succeeded (0 columns)", foreground: th.ok.foreground)
+            } else if vis_rows.is_empty() {
+                let empty_msg = if s.res_filter.is_empty() { "(0 rows)" } else { "(no matching rows)" }
+                v.text(empty_msg, foreground: th.faint.foreground, dim: true)
+            } else {
+                let ncols = res.columns.len()
+                let c_start = if s.res_col_offset < ncols { s.res_col_offset } else { 0 }
+                let c_end = if c_start + RES_VIEW_COLS < ncols { c_start + RES_VIEW_COLS } else { ncols }
+                let nrows = vis_rows.len()
+                let r_start = if s.res_row_offset < nrows { s.res_row_offset } else { 0 }
+                let r_end = if r_start + RES_VIEW_ROWS < nrows { r_start + RES_VIEW_ROWS } else { nrows }
+                let widths = compute_col_widths(s, res.columns, vis_rows, c_start, c_end, r_start, r_end)
+
+                v.row_keyed("res-hdr", width: .Fill, height: .fixed(1), gap: 2, background: th.sunken) { mut v =>
+                    if c_start > 0 {
+                        v.text("<", foreground: th.accent.foreground, bold: true)
+                    }
+                    let c = c_start
+                    while c < c_end {
+                        let w = widths[c - c_start]
+                        let is_col = focused && c == s.res_col
+                        let col_kind = classify_col_type(res.columns[c].col_type)
+                        let col_align: tui.TextAlign = if col_kind == .Numeric { .End } else { .Start }
+                        let col_hdr = if s.is_col_expanded(c) { "${res.columns[c].name} ⇿" } else { res.columns[c].name.clone() }
+                        v.text(
+                            col_hdr,
+                            width: .fixed(w),
+                            height: .fixed(1),
+                            foreground: if is_col { th.accent.foreground } else { th.title.foreground },
+                            align: col_align,
+                            bold: true,
+                            underline: is_col,
+                        )
+                        c += 1
+                    }
+                    if c_end < ncols {
+                        v.text(">", foreground: th.accent.foreground, bold: true)
+                    }
+                }
+                v.divider()
+
+                let r = r_start
+                while r < r_end {
+                    let row_cells = vis_rows[r]
+                    let is_active_row = focused && r == s.res_row
+                    let is_exp_row = s.is_row_expanded(r)
+                    let is_zebra = (r % 2) == 1
+                    let row_bg = if is_active_row { th.raised } else if is_zebra { th.sunken } else { th.base }
+                    v.row_keyed("res-row-${r}", width: .Fill, height: .fixed(1), gap: 2, background: row_bg) { mut v =>
+                        if c_start > 0 {
+                            v.text(" ", width: .fixed(1))
+                        }
+                        let c = c_start
+                        while c < c_end {
+                            let w = widths[c - c_start]
+                            let txt = if c < row_cells.len() { row_cells[c].clone() } else { "" }
+                            let is_cur_cell = focused && r == s.res_row && c == s.res_col
+                            let in_vis = focused && s.is_cell_in_visual(r, c)
+                            let is_null = txt == "NULL"
+                            let col_kind = classify_col_type(res.columns[c].col_type)
+                            let col_align: tui.TextAlign = if col_kind == .Numeric && !is_null { .End } else { .Start }
+                            let cell_fg = if is_cur_cell || in_vis {
+                                th.accent.foreground
+                            } else if is_null {
+                                th.faint.foreground
+                            } else if col_kind == .ArrayOrMap {
+                                th.link.foreground
+                            } else {
+                                th.text.foreground
+                            }
+                            let cell_bg = if in_vis && !is_cur_cell { th.selected } else { row_bg }
+                            v.box_keyed(
+                                "cell-${r}-${c}",
+                                width: .fixed(w),
+                                height: .fixed(1),
+                                background: cell_bg,
+                                hover_background: th.selected,
+                            ) { mut v =>
+                                v.text(
+                                    txt,
+                                    width: .fixed(w),
+                                    height: .fixed(1),
+                                    foreground: cell_fg,
+                                    align: col_align,
+                                    bold: is_cur_cell || in_vis,
+                                    italic: is_null,
+                                    dim: is_null && !is_cur_cell,
+                                    reverse: is_cur_cell,
+                                )
+                            }
+                            v.on_click(.SelectResultCell { row: r, col: c })
+                            c += 1
+                        }
+                    }
+                    if is_exp_row {
+                        v.col_keyed(
+                            "res-exp-${r}",
+                            width: .Fill,
+                            height: .Hug,
+                            border: .LeftThin,
+                            border_color: th.accent.foreground,
+                            background: th.sunken,
+                            padding: .x(1),
+                            gap: 0,
+                        ) { mut v =>
+                            v.text("▾ Row ${r + 1} expanded (e collapse)", foreground: th.accent.foreground, bold: true)
+                            let nc = res.columns.len()
+                            for c in 0..nc {
+                                let raw_val = if c < row_cells.len() { row_cells[c].clone() } else { "" }
+                                let (pretty_val, hint) = format_cell_preview(raw_val)
+                                let col_m = res.columns[c]
+                                v.text(
+                                    "${col_m.name} (${col_m.col_type} · ${hint}):",
+                                    foreground: th.title.foreground,
+                                    bold: true,
+                                )
+                                v.text(pretty_val, width: .Fill, foreground: th.text.foreground, wrap: true)
+                            }
+                        }
+                    }
+                    r += 1
+                }
+            }
+        } else {
+            v.text("Press F5 or Space q r to run the query.", foreground: th.faint.foreground, dim: true)
+        }
+    }
+}
+
+priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
+    let th = v.theme()
+    let out_focused = s.focus == .AiOutput
+    let in_focused = s.focus == .AiInput
+    let any_focused = out_focused || in_focused
+    let w: tui.Sizing = if full_width { .Fill } else { .fixed(s.ai_width) }
+    v.col_keyed(
+        "pane-ai",
+        width: w,
+        height: .Fill,
+        border: .Rounded,
+        border_color: pane_border_color(th, any_focused),
+        background: th.base,
+        padding: .x(1),
+        gap: 0,
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("AI", foreground: if any_focused { th.accent.foreground } else { th.title.foreground }, bold: true)
+            key_tag(mut v, "ao")
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "btn-apply-sql", "Apply[ap]", .ApplyAiSql, th.ok.foreground, th.raised, true)
+            pill(mut v, "btn-val-ai", "Exp[av]", .ExplainAiSql, th.quiet.foreground, th.raised, false)
+            pill(mut v, "btn-clear-ai", "New[an]", .ClearAi, th.quiet.foreground, th.raised, false)
+        }
+        v.on_click(.FocusPane { pane: .AiOutput, insert: false })
+        v.text(s.ai_status, width: .Fill, foreground: th.quiet.foreground, dim: true)
+        v.divider()
+        v.scroll("ai-scroll", width: .Fill, height: .Fill, offset_y: s.ai_scroll) { mut v =>
+            if !s.ai_thought.is_empty() {
+                v.text("Thinking:", foreground: th.faint.foreground, dim: true, italic: true)
+                v.text(s.ai_thought, width: .Fill, foreground: th.faint.foreground, dim: true, wrap: true)
+                v.divider()
+            }
+            if !s.ai_answer.is_empty() {
+                v.text(s.ai_answer, width: .Fill, foreground: th.text.foreground, wrap: true)
+            } else if !s.ai_running {
+                v.text(
+                    "Ask about tables, SQL, or selection (Space a s).\nContext = editor + referenced DDL + remotes + error.\nCtrl+Enter sends via ACP · Space a m model · Space a e effort.",
+                    width: .Fill,
+                    foreground: th.faint.foreground,
+                    dim: true,
+                    wrap: true,
+                )
+            }
+        }
+        v.on_click(.FocusPane { pane: .AiOutput, insert: false })
+        v.divider()
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            let mode_tag = if s.ai_insert { "INSERT" } else { "NORMAL" }
+            let lbl = if in_focused { "Prompt ${mode_tag}" } else { "Prompt" }
+            let pfg = if in_focused && s.ai_insert {
+                th.ok.foreground
+            } else if in_focused {
+                th.accent.foreground
+            } else {
+                th.quiet.foreground
+            }
+            v.text(lbl, foreground: pfg, bold: in_focused)
+            key_tag(mut v, "aa")
+            v.spacer(.Fill, .fixed(1))
+            let ask_lbl = if s.ai_running { "..." } else { "Ask ^↵" }
+            pill(mut v, "btn-ask-ai", ask_lbl, .AskAi, th.accent.foreground, th.raised, true)
+        }
+        draw_vim_input(
+            mut v,
+            "ai-input",
+            mut s.ai_input,
+            in_focused,
+            s.ai_insert,
+            false,
+            "Ask AI (i edit, Esc normal, ^↵ send)",
+            .fixed(5),
+            .Single,
+            pane_border_color(th, in_focused),
+        )
+        v.on_click(.FocusPane { pane: .AiInput, insert: true })
+    }
+}
+
+priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if s.leader == .Off {
+        return
+    }
+    let th = v.theme()
+    v.overlay(
+        "leader-popup",
+        anchor: .Right,
+        width: .fixed(40),
+        height: .Hug,
+        border: .Rounded,
+        border_color: th.border_focus,
+        background: th.overlay,
+        padding: .all(1),
+        backdrop: false,
+        trap_focus: false,
+    ) { mut v =>
+        match s.leader {
+            .Root => {
+                v.text("LEADER <Space>", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("d  Schema (dd/dt/db/di/d/) ->", foreground: th.text.foreground)
+                v.text("a  AI (aa/ao/at/am/ap/as/av)->", foreground: th.text.foreground)
+                v.text("e  Editor   r  Results", foreground: th.text.foreground)
+                v.text("q  Query (qr/qe/qc/qw)     ->", foreground: th.text.foreground)
+                v.text("b  Tabs (bn/bx/1..9)       ->", foreground: th.text.foreground)
+                v.text("y  Copy/CSV (yc/yr/yt/yf)  ->", foreground: th.text.foreground)
+                v.text("w  Window resize  z  Zoom", foreground: th.text.foreground)
+                v.text("h  SQL History    o  Recent DB", foreground: th.text.foreground)
+                v.text("c  Conn (1..9/h)  t  Theme", foreground: th.text.foreground)
+                v.text("?  Help           x  Quit", foreground: th.quiet.foreground)
+            },
+            .Data => {
+                v.text("LEADER <Space> d (Schema)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("d  Focus Schema panel", foreground: th.text.foreground)
+                v.text("t  Toggle Schema panel", foreground: th.text.foreground)
+                v.text("b  Pick Database (search)", foreground: th.text.foreground)
+                v.text("i  Table Card (DDL + sample)", foreground: th.text.foreground)
+                v.text("/  Filter tables (grep)", foreground: th.text.foreground)
+            },
+            .Ai => {
+                v.text("LEADER <Space> a (AI)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("a  Focus AI Prompt", foreground: th.text.foreground)
+                v.text("o  Focus AI Output", foreground: th.text.foreground)
+                v.text("t  Toggle AI panel", foreground: th.text.foreground)
+                v.text("m  Pick ACP model (search)", foreground: th.text.foreground)
+                v.text("e  Pick ACP effort level", foreground: th.text.foreground)
+                if !s.ai_presets.is_empty() {
+                    v.text("r  Cycle local AI presets", foreground: th.text.foreground)
+                }
+                v.text("p  Apply AI SQL to editor", foreground: th.text.foreground)
+                v.text("s  Ask AI about selection", foreground: th.text.foreground)
+                v.text("v  EXPLAIN-validate AI SQL", foreground: th.text.foreground)
+                v.text("n  New / clear AI chat", foreground: th.text.foreground)
+            },
+            .Query => {
+                v.text("LEADER <Space> q (Query)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("r  Run query (F5)", foreground: th.text.foreground)
+                v.text("e  EXPLAIN indexes=1", foreground: th.text.foreground)
+                v.text("c  Clear editor", foreground: th.text.foreground)
+                v.text("w  Toggle RO / RW", foreground: th.text.foreground)
+            },
+            .Tab => {
+                v.text("LEADER <Space> b (Tabs)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("n  New SQL tab (autosaved)", foreground: th.text.foreground)
+                v.text("x  Close current tab", foreground: th.text.foreground)
+                v.text("1..9  Switch to tab N (or gt)", foreground: th.text.foreground)
+            },
+            .Window => {
+                v.text("LEADER <Space> w (Window)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("z  Zoom / restore active pane", foreground: th.text.foreground)
+                v.text("h / l  Narrow / widen sidebar", foreground: th.text.foreground)
+                v.text("j / k  Grow / shrink editor", foreground: th.text.foreground)
+            },
+            .Copy => {
+                v.text("LEADER <Space> y (Copy/Export)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("c  Copy active cell", foreground: th.text.foreground)
+                v.text("r  Copy active row TSV", foreground: th.text.foreground)
+                v.text("t  Copy full results TSV", foreground: th.text.foreground)
+                v.text("f  Export CSV to ~/Downloads", foreground: th.text.foreground)
+                v.text("a  Copy AI answer", foreground: th.text.foreground)
+                v.text("s  Copy editor SQL", foreground: th.text.foreground)
+            },
+            .Conn => {
+                v.text("LEADER <Space> c (Conn)", foreground: th.accent.foreground, bold: true)
+                v.divider()
+                v.text("r  Remotes (@conn.db.table)", foreground: th.warn.foreground)
+                v.text("h  Recent conn/db picker [o]", foreground: th.accent.foreground)
+                let n = s.connections.len()
+                for i in 0..n {
+                    v.text("${i + 1}  ${s.connections[i].name} (:${s.connections[i].port})", foreground: th.text.foreground)
+                }
+            },
+            .Off => (),
+        }
+    }
+}
+
+priv fn draw_ai_model_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_ai_model_picker {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_ai_models()
+    let title = if s.ai_catalog_loading {
+        "ACP Model Picker (probing ${s.acp_command}...)"
+    } else {
+        "ACP Model Picker (${vis.len()} options) — Enter select, ^R refresh"
+    }
+    tui.kit.modal(mut v, "ai-model-picker-modal", title, width: .fixed(76), height: .fixed(22)) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "ai-model-filter-input",
+                mut s.ai_model_filter,
+                "Filter ACP models (e.g. claude, gpt, gemini, flash)...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if s.ai_catalog_loading && vis.len() <= 1 {
+            v.text("Discovering models from ACP agent (`${s.acp_command}`)...", foreground: th.quiet.foreground, dim: true)
+        } else if vis.is_empty() {
+            v.text("(no matching models)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 14
+            let start = if s.ai_model_selected >= max_show { s.ai_model_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
+            let i = start
+            while i < end {
+                let opt = vis[i]
+                let sel = i == s.ai_model_selected
+                let is_cur = opt.value == s.ai_model
+                let prefix = if sel { "> " } else { "  " }
+                let suffix = if is_cur { "  [active]" } else { "" }
+                let label = if opt.value.is_empty() {
+                    opt.name.clone()
+                } else if opt.name != opt.value {
+                    "${opt.value}  (${opt.name})"
+                } else {
+                    opt.value.clone()
+                }
+                v.row_keyed(
+                    "ai-m-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "${prefix}${label}${suffix}",
+                        width: .Fill,
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        bold: sel || is_cur,
+                    )
+                }
+                v.on_click(.SelectAiModel { model: opt.value.clone() })
+                i += 1
+            }
+        }
+        v.divider()
+        v.text("Type to filter · Enter select · ^R refresh ACP catalog · Esc close", foreground: th.quiet.foreground, dim: true)
+    }
+}
+
+priv fn draw_ai_effort_picker_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_ai_effort_picker {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_ai_efforts()
+    let cur = s.ai_effort_label()
+    tui.kit.modal(
+        mut v,
+        "ai-effort-picker-modal",
+        "ACP Effort / Thought Level — Enter select, Esc close",
+        width: .fixed(54),
+        height: .fixed(14),
+    ) { mut v =>
+        for i in 0..vis.len() {
+            let opt = vis[i]
+            let sel = i == s.ai_effort_selected
+            let is_cur = opt.value == cur
+            let prefix = if sel { "> " } else { "  " }
+            let suffix = if is_cur { "  [active]" } else { "" }
+            v.row_keyed(
+                "ai-e-${i}",
+                width: .Fill,
+                height: .fixed(1),
+                background: if sel { th.selected } else { th.overlay },
+                hover_background: th.selected,
+            ) { mut v =>
+                v.text(
+                    "${prefix}${opt.name}${suffix}",
+                    width: .Fill,
+                    foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                    bold: sel || is_cur,
+                )
+            }
+            v.on_click(.SelectAiEffort { effort: opt.value.clone() })
+        }
+        v.divider()
+        v.text("j/k nav · Enter select · Esc close", foreground: th.quiet.foreground, dim: true)
+    }
+}
+
+priv fn draw_remotes_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_remotes_picker {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_remotes()
+    tui.kit.modal(
+        mut v,
+        "remotes-picker-modal",
+        "Cross-Connection Remotes (${vis.len()}/${s.remotes.len()}) — credentials injected on run",
+        width: .fixed(76),
+        height: .fixed(22),
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "remotes-filter-input",
+                mut s.remotes_filter,
+                "Filter remotes (e.g. mysql-app, ch-analytics)...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if vis.is_empty() {
+            v.text("(no matching remote targets in connections config)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 13
+            let start = if s.remotes_selected >= max_show { s.remotes_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
+            let i = start
+            while i < end {
+                let r = vis[i]
+                let sel = i == s.remotes_selected
+                let prefix = if sel { "> " } else { "  " }
+                let db_tag = if !r.database.is_empty() { " · db:${r.database}" } else { "" }
+                let fn_tag = remote_table_fn(r.kind)
+                v.row_keyed(
+                    "rem-opt-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "${prefix}@${r.name}",
+                        width: .fixed(18),
+                        height: .fixed(1),
+                        foreground: if sel { th.warn.foreground } else { th.accent.foreground },
+                        bold: true,
+                    )
+                    v.text(
+                        "[${r.kind} -> ${fn_tag}()]",
+                        width: .fixed(24),
+                        height: .fixed(1),
+                        foreground: if r.kind == "mysql" { th.ok.foreground } else { th.link.foreground },
+                    )
+                    v.text(
+                        "${r.remote_host}:${r.remote_port}${db_tag}",
+                        width: .Fill,
+                        height: .fixed(1),
+                        foreground: th.quiet.foreground,
+                    )
+                }
+                v.on_click(.InsertRemoteRef { idx: i })
+                i += 1
+            }
+        }
+        v.divider()
+        v.text(
+            "Enter insert @conn. · Tab load table-discovery SQL · Use @conn.db.table or mysql(@conn,'db','tbl')",
+            foreground: th.quiet.foreground,
+            dim: true,
+        )
+    }
+}
+
+priv fn draw_recent_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_recent_picker {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_recent_targets()
+    let cur_conn = s.current_conn_name()
+    tui.kit.modal(
+        mut v,
+        "recent-picker-modal",
+        "Recent Connections & Databases (${vis.len()}) — type to filter, Enter jump",
+        width: .fixed(68),
+        height: .fixed(22),
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "recent-filter-input",
+                mut s.recent_filter,
+                "Filter conn/db (e.g. ch-prod/analytics, system)...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if vis.is_empty() {
+            v.text("(no matching conn/db)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 15
+            let start = if s.recent_selected >= max_show { s.recent_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
+            let i = start
+            while i < end {
+                let it = vis[i]
+                let sel = i == s.recent_selected
+                let is_cur = it.conn == cur_conn && it.db == s.active_db
+                let prefix = if sel { "> " } else { "  " }
+                let suffix = if is_cur { "  [active]" } else { "" }
+                v.row_keyed(
+                    "rec-opt-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "${prefix}${it.conn} / ${it.db}${suffix}",
+                        width: .Fill,
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        bold: sel || is_cur,
+                    )
+                }
+                v.on_click(.SelectRecentTarget { conn: it.conn.clone(), db: it.db.clone() })
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_db_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_db_picker {
+        return
+    }
+    let th = v.theme()
+    let dbs = s.visible_databases()
+    tui.kit.modal(
+        mut v,
+        "db-picker-modal",
+        "Pick Database (${dbs.len()}/${s.databases.len()}) — Enter select, Esc close",
+        width: .fixed(56),
+        height: .fixed(20),
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "db-filter-input",
+                mut s.db_filter,
+                "Type to filter databases...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if dbs.is_empty() {
+            v.text("(no matching databases)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 13
+            let start = if s.db_picker_selected >= max_show { s.db_picker_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < dbs.len() { start + max_show } else { dbs.len() }
+            let i = start
+            while i < end {
+                let db = dbs[i]
+                let sel = i == s.db_picker_selected
+                let is_cur = db == s.active_db
+                let prefix = if sel { "> " } else { "  " }
+                let suffix = if is_cur { " [current]" } else { "" }
+                v.row_keyed(
+                    "db-opt-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "${prefix}${db}${suffix}",
+                        width: .Fill,
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        bold: sel || is_cur,
+                    )
+                }
+                v.on_click(.SelectDb { name: db.clone() })
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_cell_preview_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_cell_preview {
+        return
+    }
+    let th = v.theme()
+    let raw = s.format_current_cell() ?? ""
+    let (pretty, hint) = format_cell_preview(raw)
+    let col_label = if s.current_col_meta() is .Some(cm) {
+        "${cm.name} (${cm.col_type})"
+    } else {
+        "col ${s.res_col + 1}"
+    }
+    let title = "Cell Preview · ${col_label} · r${s.res_row + 1}c${s.res_col + 1} · ${hint}"
+    tui.kit.modal(mut v, "cell-preview-modal", title, width: .fixed(76), height: .fixed(24)) { mut v =>
+        v.scroll("cell-preview-scroll", width: .Fill, height: .Fill, offset_y: s.cell_preview_scroll) { mut v =>
+            v.text(pretty, width: .Fill, foreground: th.text.foreground, wrap: true)
+        }
+        v.divider()
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k scroll · h/l prev/next col · y raw · Y pretty · Enter/Esc close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "preview-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+        }
+    }
+}
+
+priv fn draw_array_drill_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_array_drill {
+        return
+    }
+    let th = v.theme()
+    let title = "Array Drill · ${s.array_col_name} (${s.array_items.len()} items)"
+    tui.kit.modal(mut v, "array-drill-modal", title, width: .fixed(72), height: .fixed(22)) { mut v =>
+        if s.array_items.is_empty() {
+            v.text("(empty array)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 15
+            let start = if s.array_selected >= max_show { s.array_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < s.array_items.len() { start + max_show } else { s.array_items.len() }
+            let i = start
+            while i < end {
+                let sel = i == s.array_selected
+                v.row_keyed(
+                    "arr-item-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                ) { mut v =>
+                    v.text("[${i}] ", foreground: th.accent.foreground, bold: sel)
+                    v.text(s.array_items[i], width: .Fill, foreground: th.text.foreground, bold: sel)
+                }
+                i += 1
+            }
+        }
+        v.divider()
+        v.text("j/k nav · y copy item · J generate ARRAY JOIN query · Esc close", foreground: th.quiet.foreground, dim: true)
+    }
+}
+
+priv fn draw_table_card_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_table_card {
+        return
+    }
+    let th = v.theme()
+    let title = if s.table_card is .Some(tc) {
+        "Table Card · ${tc.database}.${tc.name} (${tc.engine})"
+    } else {
+        "Table Card (loading...)"
+    }
+    tui.kit.modal(mut v, "table-card-modal", title, width: .fixed(96), height: .fixed(30)) { mut v =>
+        if s.table_card_loading {
+            v.text("Fetching schema columns, metadata, and 5 sample rows...", foreground: th.quiet.foreground, dim: true)
+        } else if s.table_card is .Some(tc) {
+            v.text(
+                "Rows: ${tc.total_rows}   Size: ${format_bytes(tc.total_bytes)}   Engine: ${tc.engine}   Cols: ${tc.columns.len()}",
+                foreground: th.accent.foreground,
+                bold: true,
+            )
+            if !tc.partition_key.is_empty() || !tc.sorting_key.is_empty() {
+                v.text(
+                    "Partition: ${tc.partition_key}   |   Order By: ${tc.sorting_key}",
+                    width: .Fill,
+                    foreground: th.quiet.foreground,
+                )
+            }
+            v.divider()
+            v.scroll("table-card-scroll", width: .Fill, height: .Fill, offset_y: s.table_card_scroll) { mut v =>
+                if s.table_card_raw_ddl {
+                    v.text("Raw DDL (press d for Columns table):", foreground: th.title.foreground, bold: true)
+                    v.text(tc.ddl, width: .Fill, foreground: th.text.foreground, wrap: true)
+                } else {
+                    v.text("Columns (${tc.columns.len()}) — press d for raw DDL:", foreground: th.title.foreground, bold: true)
+                    v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.sunken) { mut v =>
+                        v.text("COLUMN", width: .fixed(26), height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                        v.text("TYPE", width: .fixed(30), height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                        v.text("DEFAULT / COMMENT", width: .Fill, height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                    }
+                    let nc = tc.columns.len()
+                    for i in 0..nc {
+                        let c = tc.columns[i]
+                        let note = if !c.default_expr.is_empty() && !c.comment.is_empty() {
+                            "${c.default_expr} · ${c.comment}"
+                        } else if !c.default_expr.is_empty() {
+                            c.default_expr.clone()
+                        } else {
+                            c.comment.clone()
+                        }
+                        let row_bg = if (i % 2) == 1 { th.sunken } else { th.overlay }
+                        let col_kind = classify_col_type(c.col_type)
+                        let type_fg = if col_kind == .Numeric {
+                            th.warn.foreground
+                        } else if col_kind == .ArrayOrMap {
+                            th.link.foreground
+                        } else {
+                            th.ok.foreground
+                        }
+                        v.row_keyed("tc-col-${i}", width: .Fill, height: .fixed(1), gap: 2, background: row_bg) { mut v =>
+                            v.text(c.name, width: .fixed(26), height: .fixed(1), foreground: th.text.foreground, bold: true)
+                            v.text(c.col_type, width: .fixed(30), height: .fixed(1), foreground: type_fg)
+                            v.text(note, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+                        }
+                    }
+                }
+                if tc.sample is .Some(samp) {
+                    v.divider()
+                    let ncols = samp.columns.len()
+                    let c_start = if s.table_card_col_offset < ncols { s.table_card_col_offset } else { 0 }
+                    let win: u64 = 4
+                    let c_end = if c_start + win < ncols { c_start + win } else { ncols }
+                    let col_range = if ncols > 0 { "cols ${c_start + 1}..${c_end}/${ncols}" } else { "0 cols" }
+                    v.text(
+                        "Sample (${samp.rows.len()} rows · ${col_range} · h/l scroll cols):",
+                        foreground: th.title.foreground,
+                        bold: true,
+                    )
+                    if ncols > 0 {
+                        let widths: Vec<u16> = []
+                        let c = c_start
+                        while c < c_end {
+                            let best = samp.columns[c].name.len()
+                            for row in samp.rows {
+                                if c < row.len() && row[c].len() > best {
+                                    best = row[c].len()
+                                }
+                            }
+                            let clamped = if best < 6 { 6 } else if best > 22 { 22 } else { best }
+                            widths.push(clamped.to_u16())
+                            c += 1
+                        }
+                        v.row(width: .Fill, height: .fixed(1), gap: 2, background: th.sunken) { mut v =>
+                            if c_start > 0 { v.text("<", foreground: th.accent.foreground, bold: true) }
+                            let ci = c_start
+                            while ci < c_end {
+                                let w = widths[ci - c_start]
+                                v.text(samp.columns[ci].name, width: .fixed(w), height: .fixed(1), foreground: th.accent.foreground, bold: true)
+                                ci += 1
+                            }
+                            if c_end < ncols { v.text(">", foreground: th.accent.foreground, bold: true) }
+                        }
+                        let ri: u64 = 0
+                        while ri < samp.rows.len() {
+                            let row = samp.rows[ri]
+                            let rbg = if (ri % 2) == 1 { th.sunken } else { th.overlay }
+                            v.row_keyed("tc-samp-${ri}", width: .Fill, height: .fixed(1), gap: 2, background: rbg) { mut v =>
+                                if c_start > 0 { v.text(" ", width: .fixed(1)) }
+                                let ci = c_start
+                                while ci < c_end {
+                                    let w = widths[ci - c_start]
+                                    let val = if ci < row.len() { row[ci].clone() } else { "" }
+                                    let is_null = val == "NULL"
+                                    v.text(
+                                        val,
+                                        width: .fixed(w),
+                                        height: .fixed(1),
+                                        foreground: if is_null { th.faint.foreground } else { th.text.foreground },
+                                        italic: is_null,
+                                    )
+                                    ci += 1
+                                }
+                            }
+                            ri += 1
+                        }
+                    }
+                }
+            }
+        }
+        v.divider()
+        v.text("j/k scroll · h/l scroll sample cols (0/$) · d toggle DDL · y copy DDL · Enter load · Esc close", foreground: th.quiet.foreground, dim: true)
+    }
+}
+
+priv fn draw_explain_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_explain {
+        return
+    }
+    let th = v.theme()
+    tui.kit.modal(mut v, "explain-modal", "ClickHouse EXPLAIN indexes = 1", width: .fixed(80), height: .fixed(24)) { mut v =>
+        if s.explain_loading {
+            v.text("Running EXPLAIN indexes = 1...", foreground: th.quiet.foreground, dim: true)
+        } else {
+            v.scroll("explain-scroll", width: .Fill, height: .Fill, offset_y: s.explain_scroll) { mut v =>
+                v.text(s.explain_text, width: .Fill, foreground: th.text.foreground, wrap: true)
+            }
+        }
+        v.divider()
+        v.text("j/k scroll · y copy plan · Esc/q close", foreground: th.quiet.foreground, dim: true)
+    }
+}
+
+priv fn draw_history_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_history {
+        return
+    }
+    let th = v.theme()
+    let vis = s.visible_history()
+    tui.kit.modal(
+        mut v,
+        "history-modal",
+        "Query History (${vis.len()}/${s.history.len()}) — Enter load, Esc close",
+        width: .fixed(82),
+        height: .fixed(24),
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("/", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(
+                mut v,
+                "hist-filter-input",
+                mut s.history_filter,
+                "Filter query history...",
+                width: .Fill,
+                height: .fixed(1),
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+            )
+        }
+        v.divider()
+        if vis.is_empty() {
+            v.text("(no matching history)", foreground: th.faint.foreground, dim: true)
+        } else {
+            let max_show: u64 = 16
+            let start = if s.history_selected >= max_show { s.history_selected - max_show + 1 } else { 0 }
+            let end = if start + max_show < vis.len() { start + max_show } else { vis.len() }
+            let i = start
+            while i < end {
+                let h = vis[i]
+                let sel = i == s.history_selected
+                let status_mark = if h.ok { "ok" } else { "ERR" }
+                let one_line = h.sql.replace("\n", " ")
+                v.row_keyed(
+                    "hist-row-${i}",
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
+                ) { mut v =>
+                    v.text(
+                        "[${h.conn}/${h.db} ${status_mark} ${h.rows}r ${h.elapsed_ms}ms] ${one_line}",
+                        width: .Fill,
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        bold: sel,
+                    )
+                }
+                v.on_click(.LoadHistoryItem { idx: i })
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+    if !s.show_help {
+        return
+    }
+    let th = v.theme()
+    tui.kit.modal(mut v, "help-modal", "SQLDECK Keymap (Esc to close)", width: .fixed(74), height: .Hug) { mut v =>
+        v.text("Editor [e] & AI Prompt [aa]: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)
+        v.text("  NORMAL: i/a/o/I/A · hjkl w/b 0/^/$ gg/G x dd u ^R · gt/gT tabs", foreground: th.text.foreground)
+        v.text("  INSERT: Tab schema/@remote autocomplete · F5 / ^↵ run · ^C cancel", foreground: th.text.foreground)
+        v.text("Results [r]: Vim cell grid + Array/JSON inspection", foreground: th.accent.foreground, bold: true)
+        v.text("  hjkl 0 ^ $ gg G · Enter preview (Array/JSON) · a Array drill-down", foreground: th.text.foreground)
+        v.text("  w/W expand col(s) · e/E expand row · / grep · y cell · yy row · v/V stats+y", foreground: th.text.foreground)
+        v.text("Leader <Space>: d(d/t/b/i//) · a(a/o/t/m/e/p/s/v) · q(r/e/c/w) · b(n/x)", foreground: th.accent.foreground, bold: true)
+        v.text("  y(c/r/t/f/a/s) · o recent DB · c r/@ remotes · h history · z zoom · ^Q quit", foreground: th.text.foreground)
+        v.text("Cross-connection SQL (zero-credential; creds injected on run):", foreground: th.warn.foreground, bold: true)
+        v.text("  @mysql-app.app.users · @ch-analytics.default.events · mysql(@mysql-app,'app','users')", foreground: th.text.foreground)
+        v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
+            pill(mut v, "help-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+        }
+    }
+}
+
+priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
+    let th = v.theme()
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base, gap: 0) { mut v =>
+        draw_header(s, mut v)
+        if s.zoom_pane is .Some(zp) {
+            v.row_keyed("workspace", width: .Fill, height: .Fill, gap: 0) { mut v =>
+                match zp {
+                    .Schema => draw_schema(mut s, mut v, true),
+                    .Editor => draw_editor(mut s, mut v, true),
+                    .Results => draw_results(mut s, mut v),
+                    .AiOutput => draw_ai(mut s, mut v, true),
+                    .AiInput => draw_ai(mut s, mut v, true),
+                }
+            }
+        } else {
+            v.row_keyed("workspace", width: .Fill, height: .Fill, gap: 0) { mut v =>
+                if s.show_schema {
+                    draw_schema(mut s, mut v, false)
+                }
+                v.col_keyed("center", width: .Fill, height: .Fill, gap: 0) { mut v =>
+                    draw_editor(mut s, mut v, false)
+                    draw_results(mut s, mut v)
+                }
+                if s.show_ai {
+                    draw_ai(mut s, mut v, false)
+                }
+            }
+        }
+        let left_status = if !s.toast_msg.is_empty() {
+            s.toast_msg.clone()
+        } else {
+            "Conn: ${s.current_conn_name()}/${s.active_db}"
+        }
+        let right_status = "Space leader | Tab complete | ^C cancel | Space z zoom | ^Q quit"
+        tui.kit.status_bar(mut v, "status", left_status, right_status)
+        draw_leader_overlay(s, mut v)
+        draw_ai_model_picker_overlay(mut s, mut v)
+        draw_ai_effort_picker_overlay(s, mut v)
+        draw_remotes_picker_overlay(mut s, mut v)
+        draw_recent_picker_overlay(mut s, mut v)
+        draw_db_picker_overlay(mut s, mut v)
+        draw_cell_preview_overlay(s, mut v)
+        draw_array_drill_overlay(s, mut v)
+        draw_table_card_overlay(s, mut v)
+        draw_explain_overlay(s, mut v)
+        draw_history_overlay(mut s, mut v)
+        draw_help_overlay(s, mut v)
+    }
+}
+
+pub fn draw_app(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if s.theme_override is .Some(mode) {
+        let th = tui.Theme.from(mode, v.color_depth())
+        v.with_theme(th) { mut v =>
+            draw_body(mut s, mut v)
+        }
+    } else {
+        draw_body(mut s, mut v)
+    }
+}

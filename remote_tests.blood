@@ -1,0 +1,152 @@
+namespace sqldeck
+
+priv fn sample_remotes() -> Vec<RemoteTarget> {
+    let out: Vec<RemoteTarget> = []
+    out.push(RemoteTarget {
+        id: "mysql-app",
+        name: "mysql-app",
+        kind: "mysql",
+        remote_host: "10.0.0.20",
+        remote_port: 3306u16,
+        user: "my_reader",
+        password: "S3cr'et\\pw",
+        database: "",
+    })
+    out.push(RemoteTarget {
+        id: "mysql-rw",
+        name: "mysql-rw",
+        kind: "mysql",
+        remote_host: "10.0.0.25",
+        remote_port: 3306u16,
+        user: "rw_user",
+        password: "LongGeneratedPassword99",
+        database: "",
+    })
+    out.push(RemoteTarget {
+        id: "ch-analytics",
+        name: "ch-analytics",
+        kind: "clickhouse",
+        remote_host: "10.0.0.12",
+        remote_port: 9000u16,
+        user: "ch_reader",
+        password: "ChSecret42",
+        database: "default",
+    })
+    out.push(RemoteTarget {
+        id: "pg",
+        name: "pg",
+        kind: "postgresql",
+        remote_host: "10.0.0.30",
+        remote_port: 5432u16,
+        user: "pg_u",
+        password: "PgSecret",
+        database: "warehouse",
+    })
+    out
+}
+
+test "expand_remote_sql expands unified @conn.db.table across mysql, clickhouse, and postgresql" {
+    let remotes = sample_remotes()
+    let sql = """
+SELECT e.user_id, u.email, a.cnt
+FROM events AS e
+LEFT JOIN @mysql-app.app.users AS u ON e.user_id = u.id
+LEFT JOIN @mysql-rw.jobs.tasks AS q ON e.id = q.id
+LEFT JOIN @ch-analytics.analytics.agg AS a ON e.user_id = a.user_id
+LEFT JOIN @pg.orders AS p ON e.id = p.id
+"""
+    let exp = expand_remote_sql(sql, remotes)?
+    assert exp.sql.contains("mysql('10.0.0.20:3306', 'app', 'users', 'my_reader', 'S3cr\\'et\\\\pw')")
+    assert exp.sql.contains("mysql('10.0.0.25:3306', 'jobs', 'tasks', 'rw_user', 'LongGeneratedPassword99')")
+    assert exp.sql.contains("remote('10.0.0.12:9000', 'analytics', 'agg', 'ch_reader', 'ChSecret42')")
+    assert exp.sql.contains("postgresql('10.0.0.30:5432', 'warehouse', 'orders', 'pg_u', 'PgSecret')")
+    assert exp.used_remotes.len() == 4
+}
+
+test "expand_remote_sql supports explicit mysql/remote/postgresql(@conn, ...) including 2-arg remote and view()" {
+    let remotes = sample_remotes()
+
+    let q1 = "SELECT * FROM mysql(@mysql-app, 'app', 'users') LIMIT 5"
+    let e1 = expand_remote_sql(q1, remotes)?
+    assert e1.sql == "SELECT * FROM mysql('10.0.0.20:3306', 'app', 'users', 'my_reader', 'S3cr\\'et\\\\pw') LIMIT 5"
+
+    let q2 = "SELECT * FROM remote(@ch-analytics, 'default.events') LIMIT 5"
+    let e2 = expand_remote_sql(q2, remotes)?
+    assert e2.sql == "SELECT * FROM remote('10.0.0.12:9000', 'default.events', 'ch_reader', 'ChSecret42') LIMIT 5"
+
+    let q3 = "SELECT * FROM remote(@ch-analytics, view(SELECT id FROM default.t WHERE x = 1))"
+    let e3 = expand_remote_sql(q3, remotes)?
+    assert e3.sql == "SELECT * FROM remote('10.0.0.12:9000', view(SELECT id FROM default.t WHERE x = 1), 'ch_reader', 'ChSecret42')"
+
+    let q4 = "SELECT * FROM postgresql(@pg, 'warehouse', 'users', 'public')"
+    let e4 = expand_remote_sql(q4, remotes)?
+    assert e4.sql == "SELECT * FROM postgresql('10.0.0.30:5432', 'warehouse', 'users', 'pg_u', 'PgSecret', 'public')"
+}
+
+test "expand_remote_sql ignores strings, comments, emails, backticks, and preserves UTF-8" {
+    let remotes = sample_remotes()
+    let sql = """
+-- @mysql-app.app.users in line comment · 中文注释
+/* @ch-analytics.default.t in block comment */
+SELECT 'alice@mysql-app.app.users' AS email,
+       'mysql(@mysql-app, ''a'', ''b'')' AS literal,
+       1 AS 数量
+FROM @mysql-app.`my-app`.`user-info`
+"""
+    let exp = expand_remote_sql(sql, remotes)?
+    assert exp.sql.contains("-- @mysql-app.app.users in line comment · 中文注释")
+    assert exp.sql.contains("/* @ch-analytics.default.t in block comment */")
+    assert exp.sql.contains("'alice@mysql-app.app.users'")
+    assert exp.sql.contains("'mysql(@mysql-app, ''a'', ''b'')'")
+    assert exp.sql.contains("1 AS 数量")
+    assert exp.sql.contains("mysql('10.0.0.20:3306', 'my-app', 'user-info', 'my_reader', 'S3cr\\'et\\\\pw')")
+    assert exp.used_remotes.len() == 1
+}
+
+test "expand_remote_sql fails clearly on unknown remote, missing default db, and kind mismatch" {
+    let remotes = sample_remotes()
+
+    let r1: Result<ExpandedSql, RemoteExpandError> = try {
+        expand_remote_sql("SELECT * FROM @nope.a.b", remotes)?
+    }
+    assert r1 is .Err(e1) && e1.message.contains("Unknown remote '@nope'") && e1.message.contains("@mysql-app")
+
+    let r2: Result<ExpandedSql, RemoteExpandError> = try {
+        expand_remote_sql("SELECT * FROM @mysql-app.users", remotes)?
+    }
+    assert r2 is .Err(e2) && e2.message.contains("no default database") && e2.message.contains("@mysql-app.<database>.users")
+
+    let r3: Result<ExpandedSql, RemoteExpandError> = try {
+        expand_remote_sql("SELECT * FROM mysql(@ch-analytics, 'default', 't')", remotes)?
+    }
+    assert r3 is .Err(e3) && e3.message.contains("clickhouse") && e3.message.contains("remote(@ch-analytics")
+}
+
+test "redact_remote_secrets scrubs both SQL-escaped and raw passwords and format_remotes_for_ai leaks nothing" {
+    let remotes = sample_remotes()
+    let err = "DB::Exception: failed in mysql('10.0.0.20:3306', 'app', 'u', 'my_reader', 'S3cr\\'et\\\\pw') and LongGeneratedPassword99"
+    let safe = redact_remote_secrets(err, remotes)
+    assert !safe.contains("S3cr")
+    assert !safe.contains("LongGeneratedPassword99")
+    assert safe.contains("'***'")
+    assert safe.contains("***")
+
+    let ai_hint = format_remotes_for_ai(remotes)
+    assert ai_hint.contains("@mysql-app (mysql)")
+    assert ai_hint.contains("@ch-analytics (clickhouse, default db: default)")
+    assert !ai_hint.contains("10.0.0")
+    assert !ai_hint.contains("my_reader")
+    assert !ai_hint.contains("S3cr")
+    assert !ai_hint.contains("LongGeneratedPassword99")
+    assert !ai_hint.contains("ChSecret42")
+}
+
+test "is_readonly_sql allows single read-only queries and blocks writes or multi-statement payloads" {
+    assert is_readonly_sql("SELECT * FROM @mysql-app.app.users LIMIT 5")
+    assert is_readonly_sql("  -- comment\n  /* block */ WITH x AS (SELECT 1) SELECT * FROM x;")
+    assert is_readonly_sql("DESCRIBE TABLE @mysql-app.app.users")
+    assert is_readonly_sql("EXPLAIN indexes = 1 SELECT * FROM @ch-analytics.default.t")
+    assert !is_readonly_sql("INSERT INTO @mysql-app.app.users VALUES (1)")
+    assert !is_readonly_sql("DROP TABLE foo")
+    assert !is_readonly_sql("SELECT 1; DROP TABLE foo")
+}

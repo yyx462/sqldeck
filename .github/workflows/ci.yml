@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  hygiene:
+    name: Public Hygiene & Version Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run public hygiene check
+        run: sh ./scripts/check_public_hygiene.sh
+
+  blood:
+    name: Blood Check, Lint, Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: blood-0.0.24-linux-x86_64.tar.gz
+          - os: macos-latest
+            asset: blood-0.0.24-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.asset }}" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /tmp
+          find /tmp -maxdepth 3 -type f -name blood -exec mv {} "$HOME/.local/bin/blood" \;
+          chmod +x "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify Blood toolchain
+        run: blood --version
+      - name: Check, lint, test, and build
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build sqldeck.main -o sqldeck
+          ./sqldeck --version

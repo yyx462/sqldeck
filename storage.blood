@@ -1,0 +1,252 @@
+namespace sqldeck
+
+@derive(std.Json, std.Eq)
+pub struct HistoryEntry {
+    pub conn: str,
+    pub db: str,
+    pub elapsed_ms: u64,
+    pub rows: u64,
+    pub ok: bool,
+    pub sql: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RecentTarget {
+    pub conn: str,
+    pub db: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct AiPrefs {
+    pub model: str,
+    pub effort: str,
+}
+
+pub fn state_root_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SQLDECK_STATE_DIR") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return expand_tilde(custom)
+        }
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg.trim(), "sqldeck")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".local/state/sqldeck")
+}
+
+pub fn ai_prefs_path_for(root: str) -> str {
+    std.path.join(root, "ai_prefs.json")
+}
+
+pub fn save_ai_prefs_file(path: str, prefs: AiPrefs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(path, "${std.json.encode<AiPrefs>(prefs)}\n")?
+}
+
+pub fn load_ai_prefs_file(path: str) -> AiPrefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return AiPrefs { model: "", effort: "" },
+        std.Malformed => return AiPrefs { model: "", effort: "" },
+    }
+    std.json.decode<AiPrefs>(text.trim()) catch {
+        std.json.Bad { .. } => AiPrefs { model: "", effort: "" },
+    }
+}
+
+pub fn tabs_dir_for(root: str, conn_name: str) -> str {
+    let safe = if conn_name.is_empty() { "default" } else { conn_name.clone() }
+    std.path.join(std.path.join(root, "tabs"), safe)
+}
+
+pub fn history_path_for(root: str) -> str {
+    std.path.join(root, "history.jsonl")
+}
+
+pub fn recent_targets_path_for(root: str) -> str {
+    std.path.join(root, "recent_dbs.jsonl")
+}
+
+/// Inserts or promotes `(conn, db)` to the front of MRU history (deduped, capped at 50).
+pub fn push_recent_target(items: Vec<RecentTarget>, conn: str, db: str) -> Vec<RecentTarget> {
+    let out: Vec<RecentTarget> = []
+    if !conn.is_empty() && !db.is_empty() {
+        out.push(RecentTarget { conn: conn.clone(), db: db.clone() })
+    }
+    for it in items {
+        if out.len() >= 50 {
+            break
+        }
+        if it.conn == conn && it.db == db {
+            continue
+        }
+        out.push(it.clone())
+    }
+    out
+}
+
+pub fn save_recent_targets_file(path: str, items: Vec<RecentTarget>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    let lines: Vec<str> = []
+    for it in items {
+        lines.push(std.json.encode<RecentTarget>(it))
+    }
+    let body = std.text.join(lines, "\n")
+    if !body.is_empty() {
+        body.push("\n")
+    }
+    std.sys.write_text(path, body)?
+}
+
+pub fn load_recent_targets_file(path: str) -> Vec<RecentTarget> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed => return [],
+    }
+    let out: Vec<RecentTarget> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let item = std.json.decode<RecentTarget>(trimmed) catch { std.json.Bad { .. } => continue }
+        out.push(move item)
+    }
+    out
+}
+
+/// Loads saved `.sql` tabs (`tab-1.sql`..`tab-9.sql`) from `dir`. Returns empty vec if none exist.
+pub fn load_saved_tabs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let tabs: Vec<str> = []
+    for idx in 1..=9 {
+        let p = std.path.join(dir, "tab-${idx}.sql")
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            if idx == 1 {
+                break
+            }
+            continue
+        }
+        let text = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed => continue,
+        }
+        tabs.push(move text)
+    }
+    tabs
+}
+
+/// Persists tab `idx` (0-based) as `tab-<idx+1>.sql` inside `dir`.
+pub fn save_tab_file(dir: str, idx: u64, sql: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let p = std.path.join(dir, "tab-${idx + 1}.sql")
+    std.sys.write_text(p, sql)?
+}
+
+/// Appends one query execution record to `history.jsonl` (never fails caller on malformed lines).
+pub fn append_history_file(path: str, entry: HistoryEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let existing = if exists {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => "\n",
+            std.Malformed => "\n",
+        }
+    } else {
+        ""
+    }
+    let line = std.json.encode<HistoryEntry>(entry)
+    let out = existing
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(line)
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}
+
+/// Loads query history most-recent-first (up to 200 entries).
+pub fn load_history_file(path: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed => return [],
+    }
+    let raw: Vec<HistoryEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let item = std.json.decode<HistoryEntry>(trimmed) catch { std.json.Bad { .. } => continue }
+        raw.push(move item)
+    }
+    let out: Vec<HistoryEntry> = []
+    let n = raw.len()
+    let i = n
+    while i > 0 && out.len() < 200 {
+        i -= 1
+        out.push(raw[i].clone())
+    }
+    out
+}
+
+priv fn csv_escape_field(s: str) -> str {
+    let needs_quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs_quote {
+        return s.clone()
+    }
+    let escaped = s.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Formats query columns and rows as RFC 4180 CSV.
+pub fn format_results_csv(columns: Vec<ColumnMeta>, rows: Vec<Vec<str>>) -> str {
+    let lines: Vec<str> = []
+    let hdr: Vec<str> = []
+    for c in columns {
+        hdr.push(csv_escape_field(c.name))
+    }
+    if !hdr.is_empty() {
+        lines.push(std.text.join(hdr, ","))
+    }
+    for row in rows {
+        let fields: Vec<str> = []
+        for cell in row {
+            fields.push(csv_escape_field(cell))
+        }
+        lines.push(std.text.join(fields, ","))
+    }
+    let body = std.text.join(lines, "\n")
+    if !body.is_empty() {
+        body.push("\n")
+    }
+    body
+}
+
+/// Writes CSV text into `<dl_dir>/sqldeck_<conn>_<seq>.csv` and returns the created path.
+pub fn export_csv_file(dl_dir: str, conn_name: str, seq: u64, csv_text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dl_dir)?
+    let safe = if conn_name.is_empty() { "query" } else { conn_name.clone() }
+    let path = std.path.join(dl_dir, "sqldeck_${safe}_${seq}.csv")
+    std.sys.write_text(path, csv_text)?
+    path
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        "${bytes} B"
+    } else if bytes < 1024 * 1024 {
+        "${bytes / 1024} KiB"
+    } else if bytes < 1024 * 1024 * 1024 {
+        let mb10 = (bytes * 10) / (1024 * 1024)
+        "${mb10 / 10}.${mb10 % 10} MiB"
+    } else {
+        let gb10 = (bytes * 10) / (1024 * 1024 * 1024)
+        "${gb10 / 10}.${gb10 % 10} GiB"
+    }
+}

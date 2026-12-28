@@ -1,0 +1,3018 @@
+namespace sqldeck
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Pane {
+    Schema,
+    Editor,
+    Results,
+    AiOutput,
+    AiInput,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum LeaderMenu {
+    Off,
+    Root,
+    Data,
+    Ai,
+    Query,
+    Conn,
+    Copy,
+    Tab,
+    Window,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ResultVisual {
+    Off,
+    Block,
+    Line,
+}
+
+@derive(std.Eq)
+pub enum WorkerReq {
+    // DB worker lane
+    LoadSchema { conn: Connection, database: str },
+    ExecSql { conn: Connection, database: str, sql: str, readonly: bool, query_id: str, remotes: Vec<RemoteTarget> },
+    ExplainSql { conn: Connection, database: str, sql: str, remotes: Vec<RemoteTarget> },
+    LoadTableCard { conn: Connection, database: str, table: str },
+    // AI worker lane
+    ProbeAiCatalog { cwd: str, acp_command: str },
+    AskAi { cwd: str, acp_command: str, model: str, effort: str, prompt: str },
+    // Fast utility worker lane (never blocked by slow SQL or AI)
+    CancelQuery { conn: Connection, query_id: str },
+    CopyText { text: str, label: str },
+    SaveTab { dir: str, idx: u64, sql: str },
+    AppendHistory { path: str, entry: HistoryEntry },
+    SaveRecentTargets { path: str, items: Vec<RecentTarget> },
+    SaveAiPrefs { path: str, prefs: AiPrefs },
+    ExportCsv { conn_name: str, seq: u64, csv_text: str },
+}
+
+@derive(std.Eq)
+pub enum AppMsg {
+    SelectConn { idx: u64 },
+    SelectDb { name: str },
+    SelectRecentTarget { conn: str, db: str },
+    OpenRecentPicker,
+    OpenRemotesPicker,
+    InsertRemoteRef { idx: u64 },
+    DiscoverRemoteTables { idx: u64 },
+    OpenDbPicker,
+    OpenTableCard,
+    OpenHistory,
+    StartSchemaFilter,
+    ClearSchemaFilter,
+    StartResultFilter,
+    ClearResultFilter,
+    SelectTableByName { database: str, name: str },
+    FocusPane { pane: Pane, insert: bool },
+    NewTab,
+    CloseTab,
+    SelectTab { idx: u64 },
+    RunQuery,
+    CancelRunningQuery,
+    ExplainEditorSql,
+    ClearEditor,
+    ToggleSchema,
+    ToggleAi,
+    ToggleZoom,
+    ResizePane { dx: i16, dy: i16 },
+    ToggleTheme,
+    ToggleReadonly,
+    OpenAiModelPicker,
+    OpenAiEffortPicker,
+    SelectAiModel { model: str },
+    SelectAiEffort { effort: str },
+    RefreshAiCatalog,
+    CycleAiPreset,
+    AskAi,
+    AskAiAboutSelection,
+    ExplainAiSql,
+    ApplyAiSql,
+    OpenArrayDrill,
+    CopyCell,
+    CopyRow,
+    CopyTsv,
+    ExportCsvAction,
+    CopyAi,
+    CopySql,
+    ClearAi,
+    ToggleHelp,
+    CloseOverlay,
+    ScrollAi { delta: i32 },
+    ScrollSchema { delta: i32 },
+    SelectResultCell { row: u64, col: u64 },
+    LoadHistoryItem { idx: u64 },
+    QuitApp,
+    SchemaLoaded { dbs: Vec<str>, tables: Vec<TableInfo>, cols: Vec<TableColumnEntry>, err: Option<str> },
+    QueryDone { sql: str, result: Option<QueryResult>, err: Option<str> },
+    ExplainDone { text: Option<str>, err: Option<str> },
+    TableCardDone { card: Option<TableCard>, err: Option<str> },
+    CancelDone { err: Option<str> },
+    AiCatalogLoaded { catalog: Option<AcpConfigCatalog>, err: Option<str> },
+    AiDeltaMsg { delta: AcpDelta },
+    AiDone { err: Option<str> },
+    Copied { label: str, err: Option<str> },
+    Exported { path: Option<str>, err: Option<str> },
+}
+
+pub struct AppState {
+    pub connections: Vec<Connection>,
+    pub remotes: Vec<RemoteTarget>,
+    pub active_conn: u64,
+    pub active_db: str,
+    pub databases: Vec<str>,
+    pub tables: Vec<TableInfo>,
+    pub db_columns: Vec<TableColumnEntry>,
+    pub selected_table: u64,
+    pub schema_scroll: u32,
+    pub schema_loading: bool,
+    pub schema_filter: tui.TextInputState,
+    pub schema_filtering: bool,
+
+    pub show_db_picker: bool,
+    pub db_filter: tui.TextInputState,
+    pub db_picker_selected: u64,
+
+    pub show_recent_picker: bool,
+    pub recent_targets: Vec<RecentTarget>,
+    pub recent_filter: tui.TextInputState,
+    pub recent_selected: u64,
+
+    pub show_remotes_picker: bool,
+    pub remotes_filter: tui.TextInputState,
+    pub remotes_selected: u64,
+
+    pub show_table_card: bool,
+    pub table_card: Option<TableCard>,
+    pub table_card_loading: bool,
+    pub table_card_scroll: u32,
+    pub table_card_col_offset: u64,
+    pub table_card_raw_ddl: bool,
+
+    pub show_explain: bool,
+    pub explain_text: str,
+    pub explain_loading: bool,
+    pub explain_scroll: u32,
+
+    pub show_history: bool,
+    pub history: Vec<HistoryEntry>,
+    pub history_filter: tui.TextInputState,
+    pub history_selected: u64,
+
+    pub show_array_drill: bool,
+    pub array_col_name: str,
+    pub array_items: Vec<str>,
+    pub array_selected: u64,
+
+    pub tabs: Vec<str>,
+    pub active_tab: u64,
+    pub editor: tui.TextInputState,
+    pub editor_insert: bool,
+    pub vim_pending_d: bool,
+    pub vim_pending_g: bool,
+    pub ac_candidates: Vec<str>,
+    pub ac_selected: u64,
+    pub ac_replace_start: u64,
+
+    pub result: Option<QueryResult>,
+    pub res_row: u64,
+    pub res_col: u64,
+    pub res_row_offset: u64,
+    pub res_col_offset: u64,
+    pub res_filter: tui.TextInputState,
+    pub res_filtering: bool,
+    pub res_visual: ResultVisual,
+    pub res_anchor_row: u64,
+    pub res_anchor_col: u64,
+    pub res_pending_y: bool,
+    pub res_pending_g: bool,
+    pub show_cell_preview: bool,
+    pub cell_preview_scroll: u32,
+    pub res_expanded_cols: Vec<u64>,
+    pub res_expand_all_cols: bool,
+    pub res_expanded_rows: Vec<u64>,
+    pub last_error: str,
+    pub query_running: bool,
+    pub query_seq: u64,
+    pub active_query_id: str,
+    pub readonly: bool,
+
+    pub ai_input: tui.TextInputState,
+    pub ai_insert: bool,
+    pub ai_answer: str,
+    pub ai_thought: str,
+    pub ai_status: str,
+    pub ai_running: bool,
+    pub acp_command: str,
+    pub ai_presets: Vec<AiPreset>,
+    pub ai_preset_idx: u64,
+    pub ai_model: str,
+    pub ai_effort: str,
+    pub ai_catalog: AcpConfigCatalog,
+    pub ai_catalog_loaded: bool,
+    pub ai_catalog_loading: bool,
+    pub show_ai_model_picker: bool,
+    pub ai_model_filter: tui.TextInputState,
+    pub ai_model_selected: u64,
+    pub show_ai_effort_picker: bool,
+    pub ai_effort_selected: u64,
+    pub ai_scroll: u32,
+
+    pub focus: Pane,
+    pub show_schema: bool,
+    pub show_ai: bool,
+    pub zoom_pane: Option<Pane>,
+    pub schema_width: u16,
+    pub ai_width: u16,
+    pub editor_height: u16,
+    pub leader: LeaderMenu,
+    pub show_help: bool,
+    pub theme_override: Option<ui.tokens.Theme>,
+    pub toast_msg: str,
+    pub toast_is_err: bool,
+    pub cwd: str,
+    pub state_root: str,
+    pub pid: u32,
+    pub pending_reqs: Vec<WorkerReq>,
+}
+
+pub const RES_VIEW_ROWS: u64 = 16
+pub const RES_VIEW_COLS: u64 = 6
+pub const DEFAULT_SQL: str = "SELECT version() AS v,\n       currentDatabase() AS db, now() AS ts"
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII substring check for fast table/database/result/history filtering.
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    let q = needle.trim()
+    if q.is_empty() {
+        return true
+    }
+    let hn = haystack.len()
+    let nn = q.len()
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let matched = true
+        while j < nn {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(q.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn filter_tables(tables: Vec<TableInfo>, query: str) -> Vec<TableInfo> {
+    let q = query.trim()
+    if q.is_empty() {
+        return tables.clone()
+    }
+    let out: Vec<TableInfo> = []
+    for t in tables {
+        if contains_ci(t.name, q) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn filter_databases(dbs: Vec<str>, query: str) -> Vec<str> {
+    let q = query.trim()
+    if q.is_empty() {
+        return dbs.clone()
+    }
+    let out: Vec<str> = []
+    for d in dbs {
+        if contains_ci(d, q) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+pub fn filter_result_rows(rows: Vec<Vec<str>>, query: str) -> Vec<Vec<str>> {
+    let q = query.trim()
+    if q.is_empty() {
+        return rows.clone()
+    }
+    let out: Vec<Vec<str>> = []
+    for row in rows {
+        let hit = for cell in row {
+            if contains_ci(cell, q) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+pub fn filter_history(items: Vec<HistoryEntry>, query: str) -> Vec<HistoryEntry> {
+    let q = query.trim()
+    if q.is_empty() {
+        return items.clone()
+    }
+    let out: Vec<HistoryEntry> = []
+    for h in items {
+        if contains_ci(h.sql, q) || contains_ci(h.db, q) || contains_ci(h.conn, q) {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.new_with_storage(
+    move connections: Vec<Connection>,
+    move remotes: Vec<RemoteTarget>,
+    move app_cfg: AppConfig,
+    move saved_ai_prefs: AiPrefs,
+    move cwd: str,
+    move state_root: str,
+    move saved_tabs: Vec<str>,
+    move saved_history: Vec<HistoryEntry>,
+    move saved_recent: Vec<RecentTarget>,
+    move startup_warn: str,
+    pid: u32,
+) -> AppState {
+    let active_db = if connections.len() > 0 { connections[0].database.clone() } else { "default" }
+    let tabs = if saved_tabs.is_empty() {
+        let t: Vec<str> = []
+        t.push(DEFAULT_SQL.clone())
+        t
+    } else {
+        saved_tabs
+    }
+    let editor = tui.TextInputState.multiline().with_text(tabs[0].clone())
+    let ai_input = tui.TextInputState.multiline()
+    let pending: Vec<WorkerReq> = []
+    let schema_loading = false
+    if connections.len() > 0 {
+        pending.push(.LoadSchema { conn: connections[0].clone(), database: active_db.clone() })
+        schema_loading = true
+    }
+    let init_model = if !saved_ai_prefs.model.is_empty() {
+        saved_ai_prefs.model
+    } else if app_cfg.ai_presets.len() > 0 {
+        app_cfg.ai_presets[0].model.clone()
+    } else {
+        ""
+    }
+    let init_effort = if !saved_ai_prefs.effort.is_empty() {
+        saved_ai_prefs.effort
+    } else if app_cfg.ai_presets.len() > 0 {
+        app_cfg.ai_presets[0].effort.clone()
+    } else {
+        ""
+    }
+    let has_warn = !startup_warn.is_empty()
+    AppState {
+        connections,
+        remotes,
+        active_conn: 0,
+        active_db,
+        databases: [],
+        tables: [],
+        db_columns: [],
+        selected_table: 0,
+        schema_scroll: 0,
+        schema_loading,
+        schema_filter: tui.TextInputState.single_line(),
+        schema_filtering: false,
+        show_db_picker: false,
+        db_filter: tui.TextInputState.single_line(),
+        db_picker_selected: 0,
+        show_recent_picker: false,
+        recent_targets: saved_recent,
+        recent_filter: tui.TextInputState.single_line(),
+        recent_selected: 0,
+        show_remotes_picker: false,
+        remotes_filter: tui.TextInputState.single_line(),
+        remotes_selected: 0,
+        show_table_card: false,
+        table_card: .None,
+        table_card_loading: false,
+        table_card_scroll: 0,
+        table_card_col_offset: 0,
+        table_card_raw_ddl: false,
+        show_explain: false,
+        explain_text: "",
+        explain_loading: false,
+        explain_scroll: 0,
+        show_history: false,
+        history: saved_history,
+        history_filter: tui.TextInputState.single_line(),
+        history_selected: 0,
+        show_array_drill: false,
+        array_col_name: "",
+        array_items: [],
+        array_selected: 0,
+        tabs,
+        active_tab: 0,
+        editor,
+        editor_insert: false,
+        vim_pending_d: false,
+        vim_pending_g: false,
+        ac_candidates: [],
+        ac_selected: 0,
+        ac_replace_start: 0,
+        result: .None,
+        res_row: 0,
+        res_col: 0,
+        res_row_offset: 0,
+        res_col_offset: 0,
+        res_filter: tui.TextInputState.single_line(),
+        res_filtering: false,
+        res_visual: .Off,
+        res_anchor_row: 0,
+        res_anchor_col: 0,
+        res_pending_y: false,
+        res_pending_g: false,
+        show_cell_preview: false,
+        cell_preview_scroll: 0,
+        res_expanded_cols: [],
+        res_expand_all_cols: false,
+        res_expanded_rows: [],
+        last_error: "",
+        query_running: false,
+        query_seq: 0,
+        active_query_id: "",
+        readonly: true,
+        ai_input,
+        ai_insert: false,
+        ai_answer: "",
+        ai_thought: "",
+        ai_status: "Ready (${app_cfg.acp_command})",
+        ai_running: false,
+        acp_command: app_cfg.acp_command,
+        ai_presets: app_cfg.ai_presets,
+        ai_preset_idx: 0,
+        ai_model: init_model,
+        ai_effort: init_effort,
+        ai_catalog: AcpConfigCatalog.empty(),
+        ai_catalog_loaded: false,
+        ai_catalog_loading: false,
+        show_ai_model_picker: false,
+        ai_model_filter: tui.TextInputState.single_line(),
+        ai_model_selected: 0,
+        show_ai_effort_picker: false,
+        ai_effort_selected: 0,
+        ai_scroll: 0,
+        focus: .Editor,
+        show_schema: true,
+        show_ai: true,
+        zoom_pane: .None,
+        schema_width: 33u16,
+        ai_width: 44u16,
+        editor_height: 11u16,
+        leader: .Off,
+        show_help: false,
+        theme_override: .None,
+        toast_msg: startup_warn,
+        toast_is_err: has_warn,
+        cwd,
+        state_root,
+        pid,
+        pending_reqs: pending,
+    }
+}
+
+pub fn AppState.current_conn(s: AppState) -> Option<Connection> {
+    if s.active_conn < s.connections.len() {
+        .Some(s.connections[s.active_conn].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn AppState.current_conn_name(s: AppState) -> str {
+    if s.current_conn() is .Some(c) { c.name } else { "default" }
+}
+
+pub fn AppState.theme_label(s: AppState) -> str {
+    match s.theme_override {
+        .None => "auto",
+        .Some(.Light) => "light",
+        .Some(.Dark) => "dark",
+    }
+}
+
+pub fn AppState.visible_tables(s: AppState) -> Vec<TableInfo> {
+    filter_tables(s.tables, s.schema_filter.text())
+}
+
+pub fn AppState.visible_databases(s: AppState) -> Vec<str> {
+    filter_databases(s.databases, s.db_filter.text())
+}
+
+pub fn AppState.visible_result_rows(s: AppState) -> Vec<Vec<str>> {
+    let .Some(res) = s.result else { return [] }
+    filter_result_rows(res.rows, s.res_filter.text())
+}
+
+pub fn AppState.visible_history(s: AppState) -> Vec<HistoryEntry> {
+    filter_history(s.history, s.history_filter.text())
+}
+
+pub fn AppState.visible_remotes(s: AppState) -> Vec<RemoteTarget> {
+    let q = s.remotes_filter.text().trim()
+    if q.is_empty() {
+        return s.remotes.clone()
+    }
+    let out: Vec<RemoteTarget> = []
+    for r in s.remotes {
+        if contains_ci(r.name, q)
+            || contains_ci(r.kind, q)
+            || contains_ci(r.database, q)
+            || contains_ci(r.remote_host, q) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.ai_effort_label(s: AppState) -> str {
+    let e = s.ai_effort.trim()
+    if e.is_empty() { "default" } else { e }
+}
+
+pub fn AppState.ai_model_badge(s: AppState) -> str {
+    for p in s.ai_presets {
+        if p.model == s.ai_model && (p.effort.is_empty() || p.effort == s.ai_effort) {
+            return p.label.clone()
+        }
+    }
+    short_model_label(s.ai_model)
+}
+
+pub fn AppState.visible_ai_models(s: AppState) -> Vec<AcpOption> {
+    let q = s.ai_model_filter.text().trim()
+    let out: Vec<AcpOption> = []
+    let seen = Set.new<str>()
+    let def_label = if !s.ai_catalog.default_model.is_empty() {
+        "(agent default: ${s.ai_catalog.default_model})"
+    } else {
+        "(agent default)"
+    }
+    if q.is_empty() || contains_ci(def_label, q) || contains_ci("auto", q) {
+        out.push(AcpOption { value: "", name: def_label })
+    }
+    for p in s.ai_presets {
+        if q.is_empty() || contains_ci(p.model, q) || contains_ci(p.label, q) {
+            if seen.insert(p.model.clone()) {
+                out.push(AcpOption { value: p.model.clone(), name: "${p.label} · ${p.model}" })
+            }
+        }
+    }
+    for m in s.ai_catalog.models {
+        if q.is_empty() || contains_ci(m.value, q) || contains_ci(m.name, q) {
+            if seen.insert(m.value.clone()) {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn AppState.visible_ai_efforts(s: AppState) -> Vec<AcpOption> {
+    if !s.ai_catalog.efforts.is_empty() {
+        return s.ai_catalog.efforts.clone()
+    }
+    let out: Vec<AcpOption> = []
+    out.push(AcpOption { value: "default", name: "default (agent setting)" })
+    out.push(AcpOption { value: "low", name: "low" })
+    out.push(AcpOption { value: "medium", name: "medium" })
+    out.push(AcpOption { value: "high", name: "high" })
+    out.push(AcpOption { value: "max", name: "max" })
+    out
+}
+
+/// Returns recent `(conn, db)` pairs (MRU first) plus any configured connections not yet visited,
+/// filtered live by `recent_filter` across `conn/db` and `conn db`.
+pub fn AppState.visible_recent_targets(s: AppState) -> Vec<RecentTarget> {
+    let merged: Vec<RecentTarget> = []
+    for it in s.recent_targets {
+        merged.push(it.clone())
+    }
+    for c in s.connections {
+        let already = for m in merged {
+            if m.conn == c.name && m.db == c.database {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            merged.push(RecentTarget { conn: c.name.clone(), db: c.database.clone() })
+        }
+    }
+    let q = s.recent_filter.text().trim()
+    if q.is_empty() {
+        return merged
+    }
+    let out: Vec<RecentTarget> = []
+    for it in merged {
+        let slash = "${it.conn}/${it.db}"
+        let space = "${it.conn} ${it.db}"
+        if contains_ci(slash, q) || contains_ci(space, q) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.result_col_count(s: AppState) -> u64 {
+    let .Some(res) = s.result else { return 0 }
+    res.columns.len()
+}
+
+pub fn AppState.result_visual_bounds(s: AppState) -> Option<(u64, u64, u64, u64)> {
+    if s.res_visual == .Off {
+        return .None
+    }
+    let ncols = s.result_col_count()
+    if ncols == 0 {
+        return .None
+    }
+    let r_lo = if s.res_anchor_row <= s.res_row { s.res_anchor_row } else { s.res_row }
+    let r_hi = if s.res_anchor_row >= s.res_row { s.res_anchor_row } else { s.res_row }
+    match s.res_visual {
+        .Off => .None,
+        .Line => .Some((r_lo, r_hi, 0, ncols - 1)),
+        .Block => {
+            let c_lo = if s.res_anchor_col <= s.res_col { s.res_anchor_col } else { s.res_col }
+            let c_hi = if s.res_anchor_col >= s.res_col { s.res_anchor_col } else { s.res_col }
+            .Some((r_lo, r_hi, c_lo, c_hi))
+        },
+    }
+}
+
+pub fn AppState.is_cell_in_visual(s: AppState, row: u64, col: u64) -> bool {
+    let .Some((r_lo, r_hi, c_lo, c_hi)) = s.result_visual_bounds() else { return false }
+    row >= r_lo && row <= r_hi && col >= c_lo && col <= c_hi
+}
+
+pub fn AppState.visual_selection_stats(s: AppState) -> Option<SelectionStats> {
+    let .Some((r_lo, r_hi, c_lo, c_hi)) = s.result_visual_bounds() else { return .None }
+    let rows = s.visible_result_rows()
+    if rows.is_empty() || r_lo >= rows.len() {
+        return .None
+    }
+    let end_r = if r_hi < rows.len() { r_hi } else { rows.len() - 1 }
+    let cells: Vec<str> = []
+    let r = r_lo
+    while r <= end_r {
+        let row = rows[r]
+        let c = c_lo
+        while c <= c_hi {
+            if c < row.len() {
+                cells.push(row[c].clone())
+            }
+            c += 1
+        }
+        r += 1
+    }
+    .Some(compute_selection_stats(cells))
+}
+
+/// Builds rich schema context for AI: referenced tables with exact columns/types + active DB table list.
+pub fn AppState.schema_hint(s: AppState) -> str {
+    let out = ""
+    let sql = s.editor.text()
+    // 1. Exact column lists for tables mentioned in the current SQL buffer
+    let matched_tables = Set.new<str>()
+    for t in s.tables {
+        if contains_ci(sql, t.name) {
+            let _ = matched_tables.insert(t.name.clone())
+        }
+    }
+    if matched_tables.len() > 0 {
+        out.push("Referenced table columns:\n")
+        for c in s.db_columns {
+            if matched_tables.contains(c.table) {
+                out.push("  ${c.table}.${c.name} ${c.col_type}\n")
+            }
+        }
+    }
+    // 2. Active DB table summary (up to 35 tables)
+    let n = s.tables.len()
+    let limit = if n > 35 { 35 } else { n }
+    for i in 0..limit {
+        let t = s.tables[i]
+        out.push("${t.database}.${t.name} (${t.engine}, ${t.total_rows} rows)\n")
+    }
+    out
+}
+
+/// Pretty-prints ClickHouse JSON / Array / Map cells for the Cell Preview window.
+pub fn format_cell_preview(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if (trimmed.starts_with("[") && trimmed.ends_with("]")) || (trimmed.starts_with("{") && trimmed.ends_with("}")) {
+        let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return (raw.clone(), "${raw.len()} chars") }
+        let kind_hint = if parsed.is_array() {
+            "Array (${parsed.len()} items)"
+        } else if parsed.is_object() {
+            "Map/JSON (${parsed.len()} keys)"
+        } else {
+            "${raw.len()} chars"
+        }
+        let pretty = std.json.format_pretty(trimmed) catch { std.json.Bad { .. } => raw.clone() }
+        return (pretty, kind_hint)
+    }
+    (raw.clone(), "${raw.len()} chars")
+}
+
+pub fn AppState.is_col_expanded(s: AppState, col: u64) -> bool {
+    if s.res_expand_all_cols {
+        return true
+    }
+    s.res_expanded_cols.contains(col)
+}
+
+pub fn AppState.is_row_expanded(s: AppState, row: u64) -> bool {
+    s.res_expanded_rows.contains(row)
+}
+
+priv fn toggle_u64_set(mut xs: Vec<u64>, val: u64) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == val {
+            let next: Vec<u64> = []
+            for k in 0..xs.len() {
+                if k != i {
+                    next.push(xs[k])
+                }
+            }
+            xs = next
+            return false
+        }
+        i += 1
+    }
+    xs.push(val)
+    true
+}
+
+pub fn AppState.current_col_meta(s: AppState) -> Option<ColumnMeta> {
+    let .Some(res) = s.result else { return .None }
+    if s.res_col < res.columns.len() {
+        .Some(res.columns[s.res_col].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn AppState.format_current_cell(s: AppState) -> Option<str> {
+    let rows = s.visible_result_rows()
+    if rows.is_empty() {
+        return .None
+    }
+    let r = if s.res_row < rows.len() { s.res_row } else { rows.len() - 1 }
+    let row = rows[r]
+    if row.is_empty() {
+        return .None
+    }
+    let c = if s.res_col < row.len() { s.res_col } else { row.len() - 1 }
+    .Some(row[c].clone())
+}
+
+pub fn AppState.format_selected_row_tsv(s: AppState) -> Option<str> {
+    let rows = s.visible_result_rows()
+    if rows.is_empty() {
+        return .None
+    }
+    let idx = if s.res_row < rows.len() { s.res_row } else { rows.len() - 1 }
+    .Some(std.text.join(rows[idx], "\t"))
+}
+
+pub fn AppState.format_visual_tsv(s: AppState) -> Option<(str, u64, u64)> {
+    let .Some((r_lo, r_hi, c_lo, c_hi)) = s.result_visual_bounds() else { return .None }
+    let rows = s.visible_result_rows()
+    if rows.is_empty() || r_lo >= rows.len() {
+        return .None
+    }
+    let end_r = if r_hi < rows.len() { r_hi } else { rows.len() - 1 }
+    let lines: Vec<str> = []
+    let r = r_lo
+    while r <= end_r {
+        let row = rows[r]
+        let cells: Vec<str> = []
+        let c = c_lo
+        while c <= c_hi {
+            if c < row.len() {
+                cells.push(row[c].clone())
+            } else {
+                cells.push("")
+            }
+            c += 1
+        }
+        lines.push(std.text.join(cells, "\t"))
+        r += 1
+    }
+    let n_rows = (end_r - r_lo) + 1
+    let n_cols = (c_hi - c_lo) + 1
+    .Some((std.text.join(lines, "\n"), n_rows, n_cols))
+}
+
+pub fn AppState.format_all_tsv(s: AppState) -> Option<str> {
+    let .Some(res) = s.result else { return .None }
+    let rows = s.visible_result_rows()
+    let lines: Vec<str> = []
+    let hdr: Vec<str> = []
+    for c in res.columns {
+        hdr.push(c.name.clone())
+    }
+    if !hdr.is_empty() {
+        lines.push(std.text.join(hdr, "\t"))
+    }
+    for row in rows {
+        lines.push(std.text.join(row, "\t"))
+    }
+    if lines.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(lines, "\n"))
+    }
+}
+
+priv fn remember_current_target(mut s: AppState) {
+    let conn_name = s.current_conn_name()
+    if conn_name.is_empty() || s.active_db.is_empty() {
+        return
+    }
+    s.recent_targets = push_recent_target(s.recent_targets, conn_name, s.active_db)
+    if !s.state_root.is_empty() {
+        s.pending_reqs.push(.SaveRecentTargets {
+            path: recent_targets_path_for(s.state_root),
+            items: s.recent_targets.clone(),
+        })
+    }
+}
+
+priv fn sync_active_tab(mut s: AppState) {
+    let text = s.editor.text()
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab] = text.clone()
+    }
+    if !s.state_root.is_empty() {
+        let dir = tabs_dir_for(s.state_root, s.current_conn_name())
+        s.pending_reqs.push(.SaveTab { dir, idx: s.active_tab, sql: text })
+    }
+}
+
+priv fn clamp_result_cursor(mut s: AppState) {
+    let nrows = s.visible_result_rows().len()
+    let ncols = s.result_col_count()
+    if nrows == 0 {
+        s.res_row = 0
+        s.res_row_offset = 0
+    } else {
+        if s.res_row >= nrows {
+            s.res_row = nrows - 1
+        }
+        if s.res_row < s.res_row_offset {
+            s.res_row_offset = s.res_row
+        } else if s.res_row >= s.res_row_offset + RES_VIEW_ROWS {
+            s.res_row_offset = s.res_row - RES_VIEW_ROWS + 1
+        }
+    }
+    if ncols == 0 {
+        s.res_col = 0
+        s.res_col_offset = 0
+    } else {
+        if s.res_col >= ncols {
+            s.res_col = ncols - 1
+        }
+        if s.res_col < s.res_col_offset {
+            s.res_col_offset = s.res_col
+        } else if s.res_col >= s.res_col_offset + RES_VIEW_COLS {
+            s.res_col_offset = s.res_col - RES_VIEW_COLS + 1
+        }
+    }
+}
+
+priv fn set_toast(mut s: AppState, move msg: str, is_err: bool) {
+    s.toast_msg = msg
+    s.toast_is_err = is_err
+}
+
+priv fn queue_run_query(mut s: AppState) {
+    let .Some(conn) = s.current_conn() else {
+        set_toast(mut s, "No connection configured (run: sqldeck --init)", true)
+        return
+    }
+    let sql = s.editor.text()
+    if sql.trim().is_empty() {
+        set_toast(mut s, "Editor is empty", true)
+        return
+    }
+    sync_active_tab(mut s)
+    s.query_seq += 1
+    let qid = "sqldeck_${s.pid}_${s.query_seq}"
+    s.active_query_id = qid.clone()
+    s.query_running = true
+    s.last_error = ""
+    set_toast(mut s, "Running on ${conn.name}/${s.active_db} (Ctrl+C cancel)...", false)
+    s.pending_reqs.push(.ExecSql {
+        conn,
+        database: s.active_db.clone(),
+        sql,
+        readonly: s.readonly,
+        query_id: qid,
+        remotes: s.remotes.clone(),
+    })
+}
+
+priv fn queue_explain(mut s: AppState, sql: str) {
+    let .Some(conn) = s.current_conn() else {
+        set_toast(mut s, "No ClickHouse connection", true)
+        return
+    }
+    if sql.trim().is_empty() {
+        set_toast(mut s, "No SQL to EXPLAIN", true)
+        return
+    }
+    s.show_explain = true
+    s.explain_loading = true
+    s.explain_text = ""
+    s.explain_scroll = 0
+    s.pending_reqs.push(.ExplainSql {
+        conn,
+        database: s.active_db.clone(),
+        sql: sql.clone(),
+        remotes: s.remotes.clone(),
+    })
+}
+
+priv fn queue_save_ai_prefs(mut s: AppState) {
+    if !s.state_root.is_empty() {
+        s.pending_reqs.push(.SaveAiPrefs {
+            path: ai_prefs_path_for(s.state_root),
+            prefs: AiPrefs { model: s.ai_model.clone(), effort: s.ai_effort.clone() },
+        })
+    }
+}
+
+priv fn queue_probe_ai_catalog(mut s: AppState) {
+    if s.ai_catalog_loading {
+        return
+    }
+    s.ai_catalog_loading = true
+    s.pending_reqs.push(.ProbeAiCatalog {
+        cwd: s.cwd.clone(),
+        acp_command: s.acp_command.clone(),
+    })
+}
+
+priv fn queue_ask_ai_with_question(mut s: AppState, question: str) {
+    let q = question.trim()
+    if q.is_empty() {
+        set_toast(mut s, "Type a question in the AI box first", true)
+        return
+    }
+    if s.ai_running {
+        set_toast(mut s, "AI request already running", true)
+        return
+    }
+    let conn_name = s.current_conn_name()
+    let prompt = build_copilot_prompt(CopilotContext {
+        conn_name,
+        database: s.active_db.clone(),
+        editor_sql: s.editor.text(),
+        schema_hint: s.schema_hint(),
+        remotes_hint: format_remotes_for_ai(s.remotes),
+        last_error: s.last_error.clone(),
+        question: q,
+    })
+    s.ai_running = true
+    s.ai_answer = ""
+    s.ai_thought = ""
+    s.ai_scroll = 0
+    s.ai_status = "Starting ACP (${s.ai_model_badge()} · ${s.ai_effort_label()})..."
+    s.show_ai = true
+    s.pending_reqs.push(.AskAi {
+        cwd: s.cwd.clone(),
+        acp_command: s.acp_command.clone(),
+        model: s.ai_model.clone(),
+        effort: s.ai_effort.clone(),
+        prompt,
+    })
+}
+
+priv fn queue_load_schema(mut s: AppState) {
+    let .Some(conn) = s.current_conn() else { return }
+    s.schema_loading = true
+    s.pending_reqs.push(.LoadSchema { conn, database: s.active_db.clone() })
+}
+
+priv fn clear_vim_pending(mut s: AppState) {
+    s.vim_pending_d = false
+    s.vim_pending_g = false
+    s.res_pending_y = false
+    s.res_pending_g = false
+}
+
+priv fn close_all_modals(mut s: AppState) {
+    s.show_help = false
+    s.show_db_picker = false
+    s.show_recent_picker = false
+    s.show_remotes_picker = false
+    s.show_ai_model_picker = false
+    s.show_ai_effort_picker = false
+    s.show_cell_preview = false
+    s.show_table_card = false
+    s.show_explain = false
+    s.show_history = false
+    s.show_array_drill = false
+    s.leader = .Off
+}
+
+priv fn move_focus_dir(mut s: AppState, dir: u8) {
+    s.leader = .Off
+    s.schema_filtering = false
+    s.res_filtering = false
+    s.ac_candidates.clear()
+    clear_vim_pending(mut s)
+    if dir == 0u8 {
+        match s.focus {
+            .AiInput => s.focus = .Results,
+            .AiOutput => s.focus = .Editor,
+            .Editor => if s.show_schema { s.focus = .Schema },
+            .Results => if s.show_schema { s.focus = .Schema },
+            .Schema => (),
+        }
+    } else if dir == 3u8 {
+        match s.focus {
+            .Schema => s.focus = .Editor,
+            .Editor => if s.show_ai { s.focus = .AiOutput },
+            .Results => if s.show_ai { s.focus = .AiInput },
+            .AiOutput => (),
+            .AiInput => (),
+        }
+    } else if dir == 1u8 {
+        match s.focus {
+            .Editor => s.focus = .Results,
+            .AiOutput => s.focus = .AiInput,
+            _ => (),
+        }
+    } else if dir == 2u8 {
+        match s.focus {
+            .Results => s.focus = .Editor,
+            .AiInput => s.focus = .AiOutput,
+            _ => (),
+        }
+    }
+}
+
+priv fn accept_autocomplete(mut s: AppState) -> bool {
+    if s.ac_candidates.is_empty() {
+        return false
+    }
+    let idx = if s.ac_selected < s.ac_candidates.len() { s.ac_selected } else { 0 }
+    let chosen = s.ac_candidates[idx].clone()
+    let caret = s.editor.caret()
+    let start = if s.ac_replace_start <= caret { s.ac_replace_start } else { caret }
+    let _ = s.editor.replace_range(start, caret, chosen)
+    s.ac_candidates.clear()
+    s.ac_selected = 0
+    true
+}
+
+pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
+    match msg {
+        .SelectConn { idx } => {
+            if idx < s.connections.len() {
+                sync_active_tab(mut s)
+                s.active_conn = idx
+                s.active_db = s.connections[idx].database.clone()
+                s.tables = []
+                s.db_columns = []
+                s.selected_table = 0
+                s.schema_scroll = 0
+                s.schema_filter.clear()
+                s.schema_filtering = false
+                remember_current_target(mut s)
+                set_toast(mut s, "Switched to ${s.connections[idx].name}/${s.active_db}", false)
+                queue_load_schema(mut s)
+            }
+            .Redraw
+        },
+        .SelectDb { name } => {
+            s.active_db = name.clone()
+            s.tables = []
+            s.db_columns = []
+            s.selected_table = 0
+            s.schema_scroll = 0
+            s.schema_filter.clear()
+            s.schema_filtering = false
+            s.show_db_picker = false
+            s.db_filter.clear()
+            s.db_picker_selected = 0
+            remember_current_target(mut s)
+            set_toast(mut s, "Database: ${s.current_conn_name()}/${name}", false)
+            queue_load_schema(mut s)
+            .Redraw
+        },
+        .SelectRecentTarget { conn, db } => {
+            let found_idx: Option<u64> = for k in 0..s.connections.len() {
+                if s.connections[k].name == conn || s.connections[k].id == conn {
+                    break .Some(k)
+                }
+            } else {
+                .None
+            }
+            if found_idx is .Some(idx) {
+                sync_active_tab(mut s)
+                s.active_conn = idx
+                s.active_db = db.clone()
+                s.tables = []
+                s.db_columns = []
+                s.selected_table = 0
+                s.schema_scroll = 0
+                s.schema_filter.clear()
+                s.schema_filtering = false
+                s.show_recent_picker = false
+                s.recent_filter.clear()
+                s.recent_selected = 0
+                remember_current_target(mut s)
+                set_toast(mut s, "Switched to ${s.connections[idx].name}/${db}", false)
+                queue_load_schema(mut s)
+            } else {
+                s.show_recent_picker = false
+                set_toast(mut s, "Connection '${conn}' not found in connections config", true)
+            }
+            .Redraw
+        },
+        .OpenRecentPicker => {
+            close_all_modals(mut s)
+            s.show_recent_picker = true
+            s.recent_filter.clear()
+            s.recent_selected = 0
+            .Redraw
+        },
+        .OpenRemotesPicker => {
+            close_all_modals(mut s)
+            s.show_remotes_picker = true
+            s.remotes_filter.clear()
+            s.remotes_selected = 0
+            .Redraw
+        },
+        .InsertRemoteRef { idx } => {
+            let vis = s.visible_remotes()
+            if idx < vis.len() {
+                let r = vis[idx]
+                let snippet = remote_insert_snippet(r)
+                let _ = s.editor.insert(snippet.clone())
+                sync_active_tab(mut s)
+                s.show_remotes_picker = false
+                s.remotes_filter.clear()
+                s.remotes_selected = 0
+                s.focus = .Editor
+                s.editor_insert = true
+                set_toast(mut s, "Inserted ${snippet} (${r.kind}; creds injected at run time)", false)
+            } else {
+                s.show_remotes_picker = false
+            }
+            .Redraw
+        },
+        .DiscoverRemoteTables { idx } => {
+            let vis = s.visible_remotes()
+            if idx < vis.len() {
+                let r = vis[idx]
+                s.editor.set_text(build_remote_discovery_sql(r))
+                sync_active_tab(mut s)
+                s.show_remotes_picker = false
+                s.remotes_filter.clear()
+                s.remotes_selected = 0
+                s.focus = .Editor
+                s.editor_insert = false
+                set_toast(mut s, "Loaded remote table discovery for @${r.name} (press F5 to run)", false)
+            } else {
+                s.show_remotes_picker = false
+            }
+            .Redraw
+        },
+        .OpenDbPicker => {
+            close_all_modals(mut s)
+            s.show_db_picker = true
+            s.db_filter.clear()
+            s.db_picker_selected = 0
+            .Redraw
+        },
+        .OpenTableCard => {
+            let .Some(conn) = s.current_conn() else {
+                set_toast(mut s, "No active connection", true)
+                return .Redraw
+            }
+            let vis = s.visible_tables()
+            if vis.is_empty() {
+                set_toast(mut s, "No table selected in Schema", true)
+                return .Redraw
+            }
+            let idx = if s.selected_table < vis.len() { s.selected_table } else { 0 }
+            let tbl = vis[idx]
+            close_all_modals(mut s)
+            s.show_table_card = true
+            s.table_card_loading = true
+            s.table_card = .None
+            s.table_card_scroll = 0
+            s.table_card_col_offset = 0
+            s.table_card_raw_ddl = false
+            s.pending_reqs.push(.LoadTableCard {
+                conn,
+                database: tbl.database.clone(),
+                table: tbl.name.clone(),
+            })
+            .Redraw
+        },
+        .OpenHistory => {
+            close_all_modals(mut s)
+            s.show_history = true
+            s.history_filter.clear()
+            s.history_selected = 0
+            .Redraw
+        },
+        .StartSchemaFilter => {
+            s.leader = .Off
+            s.show_schema = true
+            s.zoom_pane = .None
+            s.focus = .Schema
+            s.schema_filtering = true
+            s.selected_table = 0
+            s.schema_scroll = 0
+            .Redraw
+        },
+        .ClearSchemaFilter => {
+            s.schema_filter.clear()
+            s.schema_filtering = false
+            s.selected_table = 0
+            s.schema_scroll = 0
+            .Redraw
+        },
+        .StartResultFilter => {
+            s.leader = .Off
+            s.focus = .Results
+            s.res_filtering = true
+            s.res_visual = .Off
+            s.res_pending_y = false
+            s.res_row = 0
+            s.res_row_offset = 0
+            .Redraw
+        },
+        .ClearResultFilter => {
+            s.res_filter.clear()
+            s.res_filtering = false
+            s.res_row = 0
+            s.res_row_offset = 0
+            s.res_expanded_rows.clear()
+            clamp_result_cursor(mut s)
+            .Redraw
+        },
+        .SelectTableByName { database, name } => {
+            s.editor.set_text("SELECT *\nFROM ${database}.${name}\nLIMIT 50")
+            sync_active_tab(mut s)
+            s.focus = .Editor
+            s.editor_insert = false
+            s.schema_filtering = false
+            set_toast(mut s, "Loaded preview query for ${database}.${name}", false)
+            .Redraw
+        },
+        .FocusPane { pane, insert } => {
+            s.focus = pane
+            s.leader = .Off
+            s.schema_filtering = false
+            s.res_filtering = false
+            s.ac_candidates.clear()
+            clear_vim_pending(mut s)
+            if pane == .Editor {
+                s.editor_insert = insert
+            } else if pane == .AiInput {
+                s.ai_insert = insert
+            }
+            .Redraw
+        },
+        .NewTab => {
+            sync_active_tab(mut s)
+            if s.tabs.len() < 9 {
+                s.tabs.push("")
+                s.active_tab = s.tabs.len() - 1
+                s.editor.clear()
+                s.focus = .Editor
+                s.editor_insert = true
+                sync_active_tab(mut s)
+                set_toast(mut s, "Opened Tab ${s.active_tab + 1}", false)
+            } else {
+                set_toast(mut s, "Max 9 tabs reached", true)
+            }
+            .Redraw
+        },
+        .CloseTab => {
+            if s.tabs.len() <= 1 {
+                s.editor.clear()
+                sync_active_tab(mut s)
+                set_toast(mut s, "Cleared Tab 1", false)
+            } else {
+                let next_tabs: Vec<str> = []
+                for k in 0..s.tabs.len() {
+                    if k != s.active_tab {
+                        next_tabs.push(s.tabs[k].clone())
+                    }
+                }
+                s.tabs = next_tabs
+                if s.active_tab >= s.tabs.len() {
+                    s.active_tab = s.tabs.len() - 1
+                }
+                s.editor.set_text(s.tabs[s.active_tab].clone())
+                set_toast(mut s, "Switched to Tab ${s.active_tab + 1}", false)
+            }
+            .Redraw
+        },
+        .SelectTab { idx } => {
+            if idx < s.tabs.len() && idx != s.active_tab {
+                sync_active_tab(mut s)
+                s.active_tab = idx
+                s.editor.set_text(s.tabs[idx].clone())
+                s.ac_candidates.clear()
+                set_toast(mut s, "Tab ${idx + 1}", false)
+            }
+            .Redraw
+        },
+        .RunQuery => {
+            s.leader = .Off
+            s.ac_candidates.clear()
+            queue_run_query(mut s)
+            .Redraw
+        },
+        .CancelRunningQuery => {
+            if s.query_running && !s.active_query_id.is_empty() {
+                if s.current_conn() is .Some(conn) {
+                    set_toast(mut s, "Cancelling ${s.active_query_id}...", false)
+                    s.pending_reqs.push(.CancelQuery { conn, query_id: s.active_query_id.clone() })
+                }
+            }
+            .Redraw
+        },
+        .ExplainEditorSql => {
+            s.leader = .Off
+            queue_explain(mut s, s.editor.text())
+            .Redraw
+        },
+        .ClearEditor => {
+            s.editor.clear()
+            s.ac_candidates.clear()
+            s.focus = .Editor
+            s.editor_insert = true
+            sync_active_tab(mut s)
+            set_toast(mut s, "Editor cleared", false)
+            .Redraw
+        },
+        .ToggleSchema => {
+            s.zoom_pane = .None
+            s.show_schema = !s.show_schema
+            s.schema_filtering = false
+            if !s.show_schema && s.focus == .Schema {
+                s.focus = .Editor
+            }
+            .Redraw
+        },
+        .ToggleAi => {
+            s.zoom_pane = .None
+            s.show_ai = !s.show_ai
+            if !s.show_ai && (s.focus == .AiInput || s.focus == .AiOutput) {
+                s.focus = .Editor
+            }
+            .Redraw
+        },
+        .ToggleZoom => {
+            s.leader = .Off
+            if s.zoom_pane.is_some() {
+                s.zoom_pane = .None
+                set_toast(mut s, "Restored split layout", false)
+            } else {
+                s.zoom_pane = .Some(s.focus)
+                set_toast(mut s, "Zoomed active pane (Space z to restore)", false)
+            }
+            .Redraw
+        },
+        .ResizePane { dx, dy } => {
+            if dx != 0i16 {
+                if s.focus == .Schema {
+                    let nw = s.schema_width.to_i32() + dx.to_i32()
+                    let clamped = if nw < 20 { 20 } else if nw > 56 { 56 } else { nw }
+                    s.schema_width = clamped.to_u16()
+                } else if s.focus == .AiInput || s.focus == .AiOutput {
+                    let nw = s.ai_width.to_i32() - dx.to_i32()
+                    let clamped = if nw < 28 { 28 } else if nw > 72 { 72 } else { nw }
+                    s.ai_width = clamped.to_u16()
+                } else {
+                    let nw = s.schema_width.to_i32() + dx.to_i32()
+                    let clamped = if nw < 20 { 20 } else if nw > 56 { 56 } else { nw }
+                    s.schema_width = clamped.to_u16()
+                }
+            }
+            if dy != 0i16 {
+                let nh = s.editor_height.to_i32() + dy.to_i32()
+                let clamped = if nh < 5 { 5 } else if nh > 24 { 24 } else { nh }
+                s.editor_height = clamped.to_u16()
+            }
+            .Redraw
+        },
+        .ToggleTheme => {
+            s.theme_override = match s.theme_override {
+                .None => .Some(.Light),
+                .Some(.Light) => .Some(.Dark),
+                .Some(.Dark) => .None,
+            }
+            set_toast(mut s, "Theme: ${s.theme_label()}", false)
+            .Redraw
+        },
+        .ToggleReadonly => {
+            s.readonly = !s.readonly
+            let mode = if s.readonly { "read-only" } else { "read-write" }
+            set_toast(mut s, "Query mode: ${mode}", false)
+            .Redraw
+        },
+        .OpenAiModelPicker => {
+            close_all_modals(mut s)
+            s.show_ai_model_picker = true
+            s.ai_model_filter.clear()
+            s.ai_model_selected = 0
+            if !s.ai_catalog_loaded && !s.ai_catalog_loading {
+                queue_probe_ai_catalog(mut s)
+            }
+            .Redraw
+        },
+        .OpenAiEffortPicker => {
+            close_all_modals(mut s)
+            s.show_ai_effort_picker = true
+            let effs = s.visible_ai_efforts()
+            let cur_eff = s.ai_effort_label()
+            s.ai_effort_selected = 0
+            for i in 0..effs.len() {
+                if effs[i].value == cur_eff {
+                    s.ai_effort_selected = i
+                    break
+                }
+            }
+            if !s.ai_catalog_loaded && !s.ai_catalog_loading {
+                queue_probe_ai_catalog(mut s)
+            }
+            .Redraw
+        },
+        .SelectAiModel { model } => {
+            s.ai_model = model.clone()
+            s.show_ai_model_picker = false
+            s.ai_model_filter.clear()
+            s.ai_model_selected = 0
+            queue_save_ai_prefs(mut s)
+            let lbl = if model.is_empty() { "agent default" } else { model }
+            set_toast(mut s, "AI model: ${lbl}", false)
+            .Redraw
+        },
+        .SelectAiEffort { effort } => {
+            s.ai_effort = if effort == "default" { "" } else { effort.clone() }
+            s.show_ai_effort_picker = false
+            s.ai_effort_selected = 0
+            queue_save_ai_prefs(mut s)
+            set_toast(mut s, "AI effort: ${s.ai_effort_label()}", false)
+            .Redraw
+        },
+        .RefreshAiCatalog => {
+            s.ai_catalog_loaded = false
+            queue_probe_ai_catalog(mut s)
+            set_toast(mut s, "Probing ACP configOptions (${s.acp_command})...", false)
+            .Redraw
+        },
+        .CycleAiPreset => {
+            if s.ai_presets.is_empty() {
+                return update(mut s, .OpenAiModelPicker)
+            }
+            s.ai_preset_idx = (s.ai_preset_idx + 1) % s.ai_presets.len()
+            let p = s.ai_presets[s.ai_preset_idx]
+            s.ai_model = p.model.clone()
+            s.ai_effort = p.effort.clone()
+            queue_save_ai_prefs(mut s)
+            set_toast(mut s, "AI preset: ${p.label} (${p.model} · ${s.ai_effort_label()})", false)
+            .Redraw
+        },
+        .AskAi => {
+            queue_ask_ai_with_question(mut s, s.ai_input.text())
+            .Redraw
+        },
+        .AskAiAboutSelection => {
+            s.leader = .Off
+            let payload = if s.format_visual_tsv() is .Some((tsv, _, _)) {
+                tsv
+            } else if s.format_selected_row_tsv() is .Some(row) {
+                row
+            } else {
+                set_toast(mut s, "Select rows in Results first (v/V or focus a row)", true)
+                return .Redraw
+            }
+            let q = "Explain these result rows and suggest a follow-up ClickHouse SQL check:\n${payload}"
+            queue_ask_ai_with_question(mut s, q)
+            .Redraw
+        },
+        .ExplainAiSql => {
+            s.leader = .Off
+            if extract_sql_block(s.ai_answer) is .Some(sql) {
+                queue_explain(mut s, sql)
+            } else {
+                set_toast(mut s, "No ```sql block in AI answer to EXPLAIN", true)
+            }
+            .Redraw
+        },
+        .ApplyAiSql => {
+            if extract_sql_block(s.ai_answer) is .Some(sql) {
+                s.editor.set_text(move sql)
+                sync_active_tab(mut s)
+                s.focus = .Editor
+                s.editor_insert = false
+                set_toast(mut s, "Applied SQL from AI into editor", false)
+            } else {
+                set_toast(mut s, "No ```sql block found in AI answer", true)
+            }
+            .Redraw
+        },
+        .OpenArrayDrill => {
+            let .Some(raw) = s.format_current_cell() else {
+                set_toast(mut s, "No active cell", true)
+                return .Redraw
+            }
+            let .Some(items) = parse_array_items(raw) else {
+                set_toast(mut s, "Active cell is not a ClickHouse/JSON Array", true)
+                return .Redraw
+            }
+            let cname = if s.current_col_meta() is .Some(cm) { cm.name } else { "arr" }
+            close_all_modals(mut s)
+            s.show_array_drill = true
+            s.array_col_name = cname
+            s.array_items = items
+            s.array_selected = 0
+            .Redraw
+        },
+        .CopyCell => {
+            if s.format_current_cell() is .Some(txt) {
+                s.pending_reqs.push(.CopyText { text: txt, label: "cell" })
+            } else {
+                set_toast(mut s, "No result cell to copy", true)
+            }
+            .Redraw
+        },
+        .CopyRow => {
+            if s.format_selected_row_tsv() is .Some(txt) {
+                s.pending_reqs.push(.CopyText { text: txt, label: "whole row" })
+            } else {
+                set_toast(mut s, "No result row to copy", true)
+            }
+            .Redraw
+        },
+        .CopyTsv => {
+            if s.format_all_tsv() is .Some(txt) {
+                s.pending_reqs.push(.CopyText { text: txt, label: "results TSV" })
+            } else {
+                set_toast(mut s, "No results to copy", true)
+            }
+            .Redraw
+        },
+        .ExportCsvAction => {
+            let .Some(res) = s.result else {
+                set_toast(mut s, "No results to export", true)
+                return .Redraw
+            }
+            let csv_text = format_results_csv(res.columns, s.visible_result_rows())
+            s.query_seq += 1
+            s.pending_reqs.push(.ExportCsv {
+                conn_name: s.current_conn_name(),
+                seq: s.query_seq,
+                csv_text,
+            })
+            set_toast(mut s, "Exporting CSV to ~/Downloads...", false)
+            .Redraw
+        },
+        .CopyAi => {
+            if !s.ai_answer.trim().is_empty() {
+                s.pending_reqs.push(.CopyText { text: s.ai_answer.clone(), label: "AI answer" })
+            } else {
+                set_toast(mut s, "No AI answer to copy", true)
+            }
+            .Redraw
+        },
+        .CopySql => {
+            let txt = s.editor.text()
+            if !txt.trim().is_empty() {
+                s.pending_reqs.push(.CopyText { text: txt, label: "editor SQL" })
+            } else {
+                set_toast(mut s, "Editor is empty", true)
+            }
+            .Redraw
+        },
+        .ClearAi => {
+            s.ai_answer = ""
+            s.ai_thought = ""
+            s.ai_input.clear()
+            s.ai_scroll = 0
+            s.ai_status = "Ready (${s.acp_command})"
+            .Redraw
+        },
+        .ToggleHelp => {
+            let next = !s.show_help
+            close_all_modals(mut s)
+            s.show_help = next
+            .Redraw
+        },
+        .CloseOverlay => {
+            close_all_modals(mut s)
+            .Redraw
+        },
+        .ScrollAi { delta } => {
+            let cur = s.ai_scroll.to_i64() + delta.to_i64()
+            s.ai_scroll = if cur < 0 { 0u32 } else { cur.to_u32() }
+            .Redraw
+        },
+        .ScrollSchema { delta } => {
+            let cur = s.schema_scroll.to_i64() + delta.to_i64()
+            s.schema_scroll = if cur < 0 { 0u32 } else { cur.to_u32() }
+            .Redraw
+        },
+        .SelectResultCell { row, col } => {
+            s.focus = .Results
+            s.res_filtering = false
+            s.res_pending_y = false
+            s.res_row = row
+            s.res_col = col
+            clamp_result_cursor(mut s)
+            .Redraw
+        },
+        .LoadHistoryItem { idx } => {
+            let vis = s.visible_history()
+            if idx < vis.len() {
+                s.editor.set_text(vis[idx].sql.clone())
+                sync_active_tab(mut s)
+                s.show_history = false
+                s.focus = .Editor
+                s.editor_insert = false
+                set_toast(mut s, "Loaded SQL from history", false)
+            }
+            .Redraw
+        },
+        .QuitApp => {
+            sync_active_tab(mut s)
+            .Quit
+        },
+        .SchemaLoaded { dbs, tables, cols, err } => {
+            s.schema_loading = false
+            if err is .Some(emsg) {
+                set_toast(mut s, "Schema: ${emsg}", true)
+            } else {
+                s.databases = dbs
+                s.tables = tables
+                s.db_columns = cols
+                set_toast(mut s, "Loaded ${s.tables.len()} tables (${s.db_columns.len()} cols) in ${s.active_db}", false)
+            }
+            .Redraw
+        },
+        .QueryDone { sql, result, err } => {
+            s.query_running = false
+            s.active_query_id = ""
+            let ok = err.is_none()
+            let elapsed_ms: u64 = if result is .Some(r) { r.elapsed_ms } else { 0 }
+            let rcount: u64 = if result is .Some(r) { r.rows.len() } else { 0 }
+            let entry = HistoryEntry {
+                conn: s.current_conn_name(),
+                db: s.active_db.clone(),
+                elapsed_ms,
+                rows: rcount,
+                ok,
+                sql,
+            }
+            let next_hist: Vec<HistoryEntry> = []
+            next_hist.push(entry.clone())
+            let limit = if s.history.len() > 199 { 199 } else { s.history.len() }
+            for i in 0..limit {
+                next_hist.push(s.history[i].clone())
+            }
+            s.history = next_hist
+            if !s.state_root.is_empty() {
+                s.pending_reqs.push(.AppendHistory {
+                    path: history_path_for(s.state_root),
+                    entry,
+                })
+            }
+            remember_current_target(mut s)
+            if err is .Some(emsg) {
+                s.last_error = emsg.clone()
+                set_toast(mut s, "SQL error: ${emsg}", true)
+            } else if result is .Some(res) {
+                let summary = res.summary.clone()
+                s.result = .Some(res)
+                s.res_row = 0
+                s.res_col = 0
+                s.res_row_offset = 0
+                s.res_col_offset = 0
+                s.res_filter.clear()
+                s.res_filtering = false
+                s.res_visual = .Off
+                s.res_pending_y = false
+                s.res_pending_g = false
+                s.show_cell_preview = false
+                s.cell_preview_scroll = 0
+                s.res_expanded_cols.clear()
+                s.res_expand_all_cols = false
+                s.res_expanded_rows.clear()
+                s.last_error = ""
+                set_toast(mut s, summary, false)
+            }
+            .Redraw
+        },
+        .ExplainDone { text, err } => {
+            s.explain_loading = false
+            if err is .Some(emsg) {
+                s.explain_text = "EXPLAIN error:\n${emsg}"
+            } else if text is .Some(t) {
+                s.explain_text = t
+            }
+            .Redraw
+        },
+        .TableCardDone { card, err } => {
+            s.table_card_loading = false
+            if err is .Some(emsg) {
+                s.show_table_card = false
+                set_toast(mut s, "Table card error: ${emsg}", true)
+            } else {
+                s.table_card = card
+            }
+            .Redraw
+        },
+        .CancelDone { err } => {
+            if err is .Some(emsg) {
+                set_toast(mut s, "Cancel: ${emsg}", true)
+            } else {
+                set_toast(mut s, "Cancel sent to ClickHouse", false)
+            }
+            .Redraw
+        },
+        .AiCatalogLoaded { catalog, err } => {
+            s.ai_catalog_loading = false
+            if err is .Some(emsg) {
+                set_toast(mut s, "ACP catalog: ${emsg}", true)
+            } else if catalog is .Some(cat) {
+                s.ai_catalog = cat
+                s.ai_catalog_loaded = true
+                set_toast(
+                    mut s,
+                    "ACP discovered ${s.ai_catalog.models.len()} models, ${s.ai_catalog.efforts.len()} efforts",
+                    false,
+                )
+            }
+            .Redraw
+        },
+        .AiDeltaMsg { delta } => {
+            match delta {
+                .Text { text } => s.ai_answer.push(text),
+                .Thought { text } => s.ai_thought.push(text),
+                .Status { text } => s.ai_status = text,
+            }
+            .Redraw
+        },
+        .AiDone { err } => {
+            s.ai_running = false
+            if err is .Some(emsg) {
+                s.ai_status = "Error: ${emsg}"
+                set_toast(mut s, "AI error: ${emsg}", true)
+            } else {
+                s.ai_status = "Done (${s.ai_model_badge()} · ${s.ai_effort_label()})"
+            }
+            .Redraw
+        },
+        .Copied { label, err } => {
+            if err is .Some(emsg) {
+                set_toast(mut s, "Copy failed: ${emsg}", true)
+            } else {
+                set_toast(mut s, "Copied ${label} to clipboard", false)
+            }
+            .Redraw
+        },
+        .Exported { path, err } => {
+            if err is .Some(emsg) {
+                set_toast(mut s, "Export failed: ${emsg}", true)
+            } else if path is .Some(p) {
+                set_toast(mut s, "Exported CSV -> ${p}", false)
+            }
+            .Redraw
+        },
+    }
+}
+
+priv fn synth(mut input: tui.TextInputState, code: u32, mods: u8) {
+    let _ = input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+}
+
+/// Applies Vim NORMAL motions/edits. Returns `(handled, entered_insert, tab_delta)`.
+priv fn handle_vim_normal(
+    mut input: tui.TextInputState,
+    mut pending_d: bool,
+    mut pending_g: bool,
+    code: u32,
+    mods: u8,
+) -> (bool, bool, i8) {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if has_ctrl && (code == 114u32 || code == 82u32) { // Ctrl+r -> redo
+        pending_d = false
+        pending_g = false
+        synth(mut input, 121u32, terminal.MOD_CTRL)
+        return (true, false, 0i8)
+    }
+    if has_ctrl {
+        pending_d = false
+        pending_g = false
+        return (false, false, 0i8)
+    }
+    if pending_d {
+        pending_d = false
+        if code == 100u32 { // dd
+            synth(mut input, terminal.KEY_HOME, 0u8)
+            synth(mut input, 107u32, terminal.MOD_CTRL)
+            synth(mut input, terminal.KEY_DELETE, 0u8)
+            return (true, false, 0i8)
+        }
+        return (true, false, 0i8)
+    }
+    if pending_g {
+        pending_g = false
+        if code == 103u32 { // gg
+            let lines = input.line_count()
+            for _ in 0..lines {
+                synth(mut input, terminal.KEY_UP, 0u8)
+            }
+            synth(mut input, terminal.KEY_HOME, 0u8)
+            return (true, false, 0i8)
+        } else if code == 116u32 { // gt -> next tab
+            return (true, false, 1i8)
+        } else if code == 84u32 { // gT -> prev tab
+            return (true, false, -1i8)
+        }
+        return (true, false, 0i8)
+    }
+
+    if code == 105u32 { // i
+        return (true, true, 0i8)
+    } else if code == 97u32 { // a
+        synth(mut input, terminal.KEY_RIGHT, 0u8)
+        return (true, true, 0i8)
+    } else if code == 73u32 { // I
+        synth(mut input, terminal.KEY_HOME, 0u8)
+        return (true, true, 0i8)
+    } else if code == 65u32 { // A
+        synth(mut input, terminal.KEY_END, 0u8)
+        return (true, true, 0i8)
+    } else if code == 111u32 { // o
+        synth(mut input, terminal.KEY_END, 0u8)
+        let _ = input.insert("\n")
+        return (true, true, 0i8)
+    } else if code == 79u32 { // O
+        synth(mut input, terminal.KEY_HOME, 0u8)
+        let _ = input.insert("\n")
+        synth(mut input, terminal.KEY_UP, 0u8)
+        return (true, true, 0i8)
+    } else if code == 104u32 || code == terminal.KEY_LEFT {
+        synth(mut input, terminal.KEY_LEFT, 0u8)
+        return (true, false, 0i8)
+    } else if code == 106u32 || code == terminal.KEY_DOWN {
+        synth(mut input, terminal.KEY_DOWN, 0u8)
+        return (true, false, 0i8)
+    } else if code == 107u32 || code == terminal.KEY_UP {
+        synth(mut input, terminal.KEY_UP, 0u8)
+        return (true, false, 0i8)
+    } else if code == 108u32 || code == terminal.KEY_RIGHT {
+        synth(mut input, terminal.KEY_RIGHT, 0u8)
+        return (true, false, 0i8)
+    } else if code == 119u32 { // w
+        synth(mut input, terminal.KEY_RIGHT, terminal.MOD_ALT)
+        return (true, false, 0i8)
+    } else if code == 98u32 { // b
+        synth(mut input, terminal.KEY_LEFT, terminal.MOD_ALT)
+        return (true, false, 0i8)
+    } else if code == 48u32 || code == 94u32 || code == terminal.KEY_HOME { // 0 / ^
+        synth(mut input, terminal.KEY_HOME, 0u8)
+        return (true, false, 0i8)
+    } else if code == 36u32 || code == terminal.KEY_END { // $
+        synth(mut input, terminal.KEY_END, 0u8)
+        return (true, false, 0i8)
+    } else if code == 120u32 || code == terminal.KEY_DELETE { // x
+        synth(mut input, terminal.KEY_DELETE, 0u8)
+        return (true, false, 0i8)
+    } else if code == 117u32 { // u
+        synth(mut input, 122u32, terminal.MOD_CTRL)
+        return (true, false, 0i8)
+    } else if code == 100u32 { // d
+        pending_d = true
+        return (true, false, 0i8)
+    } else if code == 103u32 { // g
+        pending_g = true
+        return (true, false, 0i8)
+    } else if code == 71u32 { // G
+        let lines = input.line_count()
+        for _ in 0..lines {
+            synth(mut input, terminal.KEY_DOWN, 0u8)
+        }
+        synth(mut input, terminal.KEY_END, 0u8)
+        return (true, false, 0i8)
+    }
+    (false, false, 0i8)
+}
+
+priv fn handle_results_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_alt = (mods & terminal.MOD_ALT) != 0u8
+
+    if code == terminal.KEY_ESCAPE {
+        s.res_pending_y = false
+        s.res_pending_g = false
+        if s.res_visual != .Off {
+            s.res_visual = .Off
+            return .Redraw
+        }
+        if !s.res_filter.is_empty() {
+            return update(mut s, .ClearResultFilter)
+        }
+        return .Redraw
+    }
+
+    if !has_ctrl && !has_alt && code == 47u32 {
+        return update(mut s, .StartResultFilter)
+    }
+
+    let rows = s.visible_result_rows()
+    let nrows = rows.len()
+    let ncols = s.result_col_count()
+    if nrows == 0 || ncols == 0 {
+        return .None
+    }
+
+    if !has_ctrl && !has_alt && code == 121u32 { // y
+        s.res_pending_g = false
+        if s.res_visual != .Off {
+            if s.format_visual_tsv() is .Some((txt, nr, nc)) {
+                s.res_visual = .Off
+                s.res_pending_y = false
+                s.pending_reqs.push(.CopyText { text: txt, label: "${nr}x${nc} selection" })
+                set_toast(mut s, "Copying ${nr}x${nc} selection...", false)
+            }
+            return .Redraw
+        }
+        if s.res_pending_y {
+            s.res_pending_y = false
+            if s.format_selected_row_tsv() is .Some(txt) {
+                s.pending_reqs.push(.CopyText { text: txt, label: "whole row (${ncols} cols)" })
+                set_toast(mut s, "Copied whole row (${ncols} cols)", false)
+            }
+            return .Redraw
+        }
+        s.res_pending_y = true
+        if s.format_current_cell() is .Some(txt) {
+            s.pending_reqs.push(.CopyText { text: txt, label: "cell (y again for row)" })
+            set_toast(mut s, "Copied cell (press y again for whole row)", false)
+        }
+        return .Redraw
+    }
+
+    s.res_pending_y = false
+
+    if s.res_pending_g {
+        s.res_pending_g = false
+        if !has_ctrl && !has_alt && code == 103u32 {
+            s.res_row = 0
+            clamp_result_cursor(mut s)
+            return .Redraw
+        }
+        return .Redraw
+    }
+
+    if !has_ctrl && !has_alt {
+        if code == 118u32 { // v
+            if s.res_visual == .Block {
+                s.res_visual = .Off
+            } else {
+                s.res_visual = .Block
+                s.res_anchor_row = s.res_row
+                s.res_anchor_col = s.res_col
+            }
+            return .Redraw
+        } else if code == 86u32 { // V
+            if s.res_visual == .Line {
+                s.res_visual = .Off
+            } else {
+                s.res_visual = .Line
+                s.res_anchor_row = s.res_row
+                s.res_anchor_col = 0
+            }
+            return .Redraw
+        } else if code == 104u32 || code == terminal.KEY_LEFT {
+            if s.res_col > 0 { s.res_col -= 1 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == 108u32 || code == terminal.KEY_RIGHT {
+            if s.res_col + 1 < ncols { s.res_col += 1 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == 106u32 || code == terminal.KEY_DOWN {
+            if s.res_row + 1 < nrows { s.res_row += 1 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == 107u32 || code == terminal.KEY_UP {
+            if s.res_row > 0 { s.res_row -= 1 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == 48u32 || code == 94u32 || code == terminal.KEY_HOME { // 0 / ^
+            s.res_col = 0
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == 36u32 || code == terminal.KEY_END { // $
+            s.res_col = ncols - 1
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == terminal.KEY_ENTER || code == 75u32 { // Enter / K -> Cell Preview
+            s.show_cell_preview = true
+            s.cell_preview_scroll = 0
+            return .Redraw
+        } else if code == 97u32 { // a -> ClickHouse Array Drill-down
+            return update(mut s, .OpenArrayDrill)
+        } else if code == 119u32 { // w -> expand col
+            let on = toggle_u64_set(mut s.res_expanded_cols, s.res_col)
+            let lbl = if on { "Expanded column ${s.res_col + 1}" } else { "Collapsed column ${s.res_col + 1}" }
+            set_toast(mut s, lbl, false)
+            return .Redraw
+        } else if code == 87u32 { // W -> expand all cols
+            s.res_expand_all_cols = !s.res_expand_all_cols
+            let lbl = if s.res_expand_all_cols { "Expanded all columns" } else { "Reset column widths" }
+            set_toast(mut s, lbl, false)
+            return .Redraw
+        } else if code == 101u32 { // e -> expand row inline
+            let on = toggle_u64_set(mut s.res_expanded_rows, s.res_row)
+            let lbl = if on { "Expanded row ${s.res_row + 1}" } else { "Collapsed row ${s.res_row + 1}" }
+            set_toast(mut s, lbl, false)
+            return .Redraw
+        } else if code == 69u32 { // E -> collapse all rows
+            s.res_expanded_rows.clear()
+            set_toast(mut s, "Collapsed all rows", false)
+            return .Redraw
+        } else if code == 103u32 { // g
+            s.res_pending_g = true
+            return .Redraw
+        } else if code == 71u32 { // G
+            s.res_row = nrows - 1
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == terminal.KEY_PAGE_DOWN {
+            let next = s.res_row + RES_VIEW_ROWS
+            s.res_row = if next < nrows { next } else { nrows - 1 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        } else if code == terminal.KEY_PAGE_UP {
+            s.res_row = if s.res_row > RES_VIEW_ROWS { s.res_row - RES_VIEW_ROWS } else { 0 }
+            clamp_result_cursor(mut s)
+            return .Redraw
+        }
+    }
+    .None
+}
+
+priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.leader = .Off
+        return .Redraw
+    }
+    match s.leader {
+        .Off => .None,
+        .Root => {
+            if code == 100u32 { // d -> Schema
+                s.leader = .Data
+                .Redraw
+            } else if code == 97u32 { // a -> AI
+                s.leader = .Ai
+                .Redraw
+            } else if code == 101u32 { // e -> Editor
+                s.leader = .Off
+                s.focus = .Editor
+                .Redraw
+            } else if code == 114u32 { // r -> Results
+                s.leader = .Off
+                s.focus = .Results
+                .Redraw
+            } else if code == 113u32 { // q -> Query
+                s.leader = .Query
+                .Redraw
+            } else if code == 98u32 { // b -> Tabs/Buffers
+                s.leader = .Tab
+                .Redraw
+            } else if code == 119u32 { // w -> Window resize/zoom
+                s.leader = .Window
+                .Redraw
+            } else if code == 122u32 { // z -> Zoom toggle
+                update(mut s, .ToggleZoom)
+            } else if code == 104u32 { // h -> History modal
+                update(mut s, .OpenHistory)
+            } else if code == 111u32 { // o -> Recent conn/db picker
+                update(mut s, .OpenRecentPicker)
+            } else if code == 64u32 { // @ -> Cross-connection remotes picker
+                update(mut s, .OpenRemotesPicker)
+            } else if code == 99u32 { // c -> Connection
+                s.leader = .Conn
+                .Redraw
+            } else if code == 121u32 { // y -> Copy/Export
+                s.leader = .Copy
+                .Redraw
+            } else if code == 116u32 { // t -> Theme
+                s.leader = .Off
+                update(mut s, .ToggleTheme)
+            } else if code == 63u32 { // ? -> Help
+                s.leader = .Off
+                s.show_help = true
+                .Redraw
+            } else if code == 120u32 { // x -> Quit
+                s.leader = .Off
+                update(mut s, .QuitApp)
+            } else {
+                s.leader = .Off
+                .Redraw
+            }
+        },
+        .Data => {
+            s.leader = .Off
+            if code == 100u32 {
+                s.show_schema = true
+                s.zoom_pane = .None
+                s.focus = .Schema
+                .Redraw
+            } else if code == 116u32 {
+                update(mut s, .ToggleSchema)
+            } else if code == 47u32 {
+                update(mut s, .StartSchemaFilter)
+            } else if code == 98u32 {
+                update(mut s, .OpenDbPicker)
+            } else if code == 105u32 {
+                update(mut s, .OpenTableCard)
+            } else {
+                .Redraw
+            }
+        },
+        .Ai => {
+            s.leader = .Off
+            if code == 97u32 {
+                s.show_ai = true
+                s.zoom_pane = .None
+                s.focus = .AiInput
+                .Redraw
+            } else if code == 111u32 {
+                s.show_ai = true
+                s.zoom_pane = .None
+                s.focus = .AiOutput
+                .Redraw
+            } else if code == 116u32 {
+                update(mut s, .ToggleAi)
+            } else if code == 109u32 {
+                update(mut s, .OpenAiModelPicker)
+            } else if code == 101u32 {
+                update(mut s, .OpenAiEffortPicker)
+            } else if code == 114u32 {
+                update(mut s, .CycleAiPreset)
+            } else if code == 112u32 {
+                update(mut s, .ApplyAiSql)
+            } else if code == 115u32 {
+                update(mut s, .AskAiAboutSelection)
+            } else if code == 118u32 {
+                update(mut s, .ExplainAiSql)
+            } else if code == 110u32 {
+                update(mut s, .ClearAi)
+            } else {
+                .Redraw
+            }
+        },
+        .Query => {
+            s.leader = .Off
+            if code == 114u32 {
+                update(mut s, .RunQuery)
+            } else if code == 101u32 {
+                update(mut s, .ExplainEditorSql)
+            } else if code == 99u32 {
+                update(mut s, .ClearEditor)
+            } else if code == 119u32 {
+                update(mut s, .ToggleReadonly)
+            } else {
+                .Redraw
+            }
+        },
+        .Tab => {
+            s.leader = .Off
+            if code == 110u32 { // n -> new tab
+                update(mut s, .NewTab)
+            } else if code == 120u32 { // x -> close tab
+                update(mut s, .CloseTab)
+            } else if code >= 49u32 && code <= 57u32 {
+                update(mut s, .SelectTab { idx: (code - 49u32).to_u64() })
+            } else {
+                .Redraw
+            }
+        },
+        .Window => {
+            s.leader = .Off
+            if code == 122u32 {
+                update(mut s, .ToggleZoom)
+            } else if code == 104u32 {
+                update(mut s, .ResizePane { dx: -4i16, dy: 0i16 })
+            } else if code == 108u32 {
+                update(mut s, .ResizePane { dx: 4i16, dy: 0i16 })
+            } else if code == 106u32 {
+                update(mut s, .ResizePane { dx: 0i16, dy: 2i16 })
+            } else if code == 107u32 {
+                update(mut s, .ResizePane { dx: 0i16, dy: -2i16 })
+            } else {
+                .Redraw
+            }
+        },
+        .Conn => {
+            s.leader = .Off
+            if code == 104u32 || code == 111u32 { // h / o -> recent conn/db history picker
+                update(mut s, .OpenRecentPicker)
+            } else if code == 114u32 || code == 64u32 { // r / @ -> cross-connection remotes picker
+                update(mut s, .OpenRemotesPicker)
+            } else if code >= 49u32 && code <= 57u32 {
+                let idx = (code - 49u32).to_u64()
+                update(mut s, .SelectConn { idx })
+            } else {
+                .Redraw
+            }
+        },
+        .Copy => {
+            s.leader = .Off
+            if code == 97u32 {
+                update(mut s, .CopyAi)
+            } else if code == 99u32 {
+                update(mut s, .CopyCell)
+            } else if code == 114u32 {
+                update(mut s, .CopyRow)
+            } else if code == 116u32 {
+                update(mut s, .CopyTsv)
+            } else if code == 102u32 {
+                update(mut s, .ExportCsvAction)
+            } else if code == 115u32 {
+                update(mut s, .CopySql)
+            } else {
+                .Redraw
+            }
+        },
+    }
+}
+
+priv fn handle_cell_preview_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || (!has_ctrl && code == 113u32) {
+        s.show_cell_preview = false
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        s.cell_preview_scroll += 2u32
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        s.cell_preview_scroll = if s.cell_preview_scroll >= 2u32 { s.cell_preview_scroll - 2u32 } else { 0u32 }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        s.cell_preview_scroll += 10u32
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.cell_preview_scroll = if s.cell_preview_scroll >= 10u32 { s.cell_preview_scroll - 10u32 } else { 0u32 }
+        return .Redraw
+    }
+    let ncols = s.result_col_count()
+    if !has_ctrl && (code == 104u32 || code == terminal.KEY_LEFT) {
+        if s.res_col > 0 {
+            s.res_col -= 1
+            s.cell_preview_scroll = 0
+            clamp_result_cursor(mut s)
+        }
+        return .Redraw
+    }
+    if !has_ctrl && (code == 108u32 || code == terminal.KEY_RIGHT) {
+        if s.res_col + 1 < ncols {
+            s.res_col += 1
+            s.cell_preview_scroll = 0
+            clamp_result_cursor(mut s)
+        }
+        return .Redraw
+    }
+    if !has_ctrl && code == 121u32 {
+        if s.format_current_cell() is .Some(raw) {
+            s.pending_reqs.push(.CopyText { text: raw, label: "raw cell" })
+        }
+        return .Redraw
+    }
+    if !has_ctrl && code == 89u32 {
+        if s.format_current_cell() is .Some(raw) {
+            let (pretty, _) = format_cell_preview(raw)
+            s.pending_reqs.push(.CopyText { text: pretty, label: "pretty cell" })
+        }
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_array_drill_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || (!has_ctrl && code == 113u32) {
+        s.show_array_drill = false
+        return .Redraw
+    }
+    let n = s.array_items.len()
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        if s.array_selected + 1 < n { s.array_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        if s.array_selected > 0 { s.array_selected -= 1 }
+        return .Redraw
+    }
+    if !has_ctrl && code == 121u32 && s.array_selected < n { // y copies item
+        s.pending_reqs.push(.CopyText { text: s.array_items[s.array_selected].clone(), label: "array item [${s.array_selected}]" })
+        return .Redraw
+    }
+    if !has_ctrl && code == 74u32 { // J inserts ARRAY JOIN template into editor
+        let base_sql = s.editor.text().trim()
+        let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+        s.editor.set_text(move next_sql)
+        sync_active_tab(mut s)
+        s.show_array_drill = false
+        s.focus = .Editor
+        s.editor_insert = false
+        set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_table_card_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || (!has_ctrl && code == 113u32) {
+        s.show_table_card = false
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        s.table_card_scroll += 2u32
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        s.table_card_scroll = if s.table_card_scroll >= 2u32 { s.table_card_scroll - 2u32 } else { 0u32 }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        s.table_card_scroll += 10u32
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.table_card_scroll = if s.table_card_scroll >= 10u32 { s.table_card_scroll - 10u32 } else { 0u32 }
+        return .Redraw
+    }
+    // h / l / 0 / ^ / $ scroll the Sample Rows columns horizontally!
+    if !has_ctrl && (code == 104u32 || code == terminal.KEY_LEFT) {
+        if s.table_card_col_offset > 0 { s.table_card_col_offset -= 1 }
+        return .Redraw
+    }
+    if !has_ctrl && (code == 108u32 || code == terminal.KEY_RIGHT) {
+        if s.table_card is .Some(tc) {
+            if tc.sample is .Some(samp) {
+                if s.table_card_col_offset + 1 < samp.columns.len() {
+                    s.table_card_col_offset += 1
+                }
+            }
+        }
+        return .Redraw
+    }
+    if !has_ctrl && (code == 48u32 || code == 94u32 || code == terminal.KEY_HOME) {
+        s.table_card_col_offset = 0
+        return .Redraw
+    }
+    if !has_ctrl && (code == 36u32 || code == terminal.KEY_END) {
+        if s.table_card is .Some(tc) {
+            if tc.sample is .Some(samp) {
+                let nc = samp.columns.len()
+                s.table_card_col_offset = if nc > 4 { nc - 4 } else { 0 }
+            }
+        }
+        return .Redraw
+    }
+    if !has_ctrl && code == 100u32 { // d toggles Columns table <-> raw DDL
+        s.table_card_raw_ddl = !s.table_card_raw_ddl
+        s.table_card_scroll = 0
+        return .Redraw
+    }
+    if !has_ctrl && code == 121u32 { // y copies DDL
+        if s.table_card is .Some(tc) {
+            s.pending_reqs.push(.CopyText { text: tc.ddl.clone(), label: "table DDL" })
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.table_card is .Some(tc) {
+            s.show_table_card = false
+            return update(mut s, .SelectTableByName { database: tc.database.clone(), name: tc.name.clone() })
+        }
+    }
+    .None
+}
+
+priv fn handle_explain_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || (!has_ctrl && code == 113u32) {
+        s.show_explain = false
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        s.explain_scroll += 2u32
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        s.explain_scroll = if s.explain_scroll >= 2u32 { s.explain_scroll - 2u32 } else { 0u32 }
+        return .Redraw
+    }
+    if !has_ctrl && code == 121u32 && !s.explain_text.is_empty() {
+        s.pending_reqs.push(.CopyText { text: s.explain_text.clone(), label: "EXPLAIN plan" })
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_history_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_history = false
+        return .Redraw
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let vis = s.visible_history()
+    if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+        if s.history_selected + 1 < vis.len() { s.history_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+        if s.history_selected > 0 { s.history_selected -= 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.history_selected < vis.len() {
+            return update(mut s, .LoadHistoryItem { idx: s.history_selected })
+        }
+        s.show_history = false
+        return .Redraw
+    }
+    let act = s.history_filter.handle_key(tui.KeyEvent { code, mods, kind })
+    if act != .None {
+        s.history_selected = 0
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_ai_model_picker_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_ai_model_picker = false
+        return .Redraw
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let vis = s.visible_ai_models()
+    if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+        if s.ai_model_selected + 1 < vis.len() { s.ai_model_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+        if s.ai_model_selected > 0 { s.ai_model_selected -= 1 }
+        return .Redraw
+    }
+    if has_ctrl && (code == 114u32 || code == 82u32) { // Ctrl+R refreshes ACP catalog
+        return update(mut s, .RefreshAiCatalog)
+    }
+    if code == terminal.KEY_ENTER {
+        if s.ai_model_selected < vis.len() {
+            return update(mut s, .SelectAiModel { model: vis[s.ai_model_selected].value.clone() })
+        }
+        s.show_ai_model_picker = false
+        return .Redraw
+    }
+    let act = s.ai_model_filter.handle_key(tui.KeyEvent { code, mods, kind })
+    if act != .None {
+        s.ai_model_selected = 0
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_ai_effort_picker_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE || (!has_ctrl && code == 113u32) {
+        s.show_ai_effort_picker = false
+        return .Redraw
+    }
+    let vis = s.visible_ai_efforts()
+    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+        if s.ai_effort_selected + 1 < vis.len() { s.ai_effort_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+        if s.ai_effort_selected > 0 { s.ai_effort_selected -= 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.ai_effort_selected < vis.len() {
+            return update(mut s, .SelectAiEffort { effort: vis[s.ai_effort_selected].value.clone() })
+        }
+        s.show_ai_effort_picker = false
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_remotes_picker_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_remotes_picker = false
+        return .Redraw
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let vis = s.visible_remotes()
+    if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+        if s.remotes_selected + 1 < vis.len() { s.remotes_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+        if s.remotes_selected > 0 { s.remotes_selected -= 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.remotes_selected < vis.len() {
+            return update(mut s, .InsertRemoteRef { idx: s.remotes_selected })
+        }
+        s.show_remotes_picker = false
+        return .Redraw
+    }
+    if code == terminal.KEY_TAB || (has_ctrl && (code == 116u32 || code == 84u32)) {
+        if s.remotes_selected < vis.len() {
+            return update(mut s, .DiscoverRemoteTables { idx: s.remotes_selected })
+        }
+        return .Redraw
+    }
+    let act = s.remotes_filter.handle_key(tui.KeyEvent { code, mods, kind })
+    if act != .None {
+        s.remotes_selected = 0
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_recent_picker_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_recent_picker = false
+        return .Redraw
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let vis = s.visible_recent_targets()
+    if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+        if s.recent_selected + 1 < vis.len() { s.recent_selected += 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+        if s.recent_selected > 0 { s.recent_selected -= 1 }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.recent_selected < vis.len() {
+            let chosen = vis[s.recent_selected]
+            return update(mut s, .SelectRecentTarget { conn: chosen.conn.clone(), db: chosen.db.clone() })
+        }
+        s.show_recent_picker = false
+        return .Redraw
+    }
+    let act = s.recent_filter.handle_key(tui.KeyEvent { code, mods, kind })
+    if act != .None {
+        s.recent_selected = 0
+        return .Redraw
+    }
+    .None
+}
+
+priv fn handle_db_picker_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_db_picker = false
+        return .Redraw
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let dbs = s.visible_databases()
+    if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+        if s.db_picker_selected + 1 < dbs.len() {
+            s.db_picker_selected += 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+        if s.db_picker_selected > 0 {
+            s.db_picker_selected -= 1
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.db_picker_selected < dbs.len() {
+            let chosen = dbs[s.db_picker_selected].clone()
+            return update(mut s, .SelectDb { name: chosen })
+        }
+        s.show_db_picker = false
+        return .Redraw
+    }
+    let act = s.db_filter.handle_key(tui.KeyEvent { code, mods, kind })
+    if act != .None {
+        s.db_picker_selected = 0
+        return .Redraw
+    }
+    .None
+}
+
+pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    match ev {
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= rx.len() {
+                let txt = std.text.from_utf8_slice(rx[start..end]) catch { std.Malformed => return .None }
+                if !txt.is_empty() {
+                    if s.show_ai_model_picker {
+                        let _ = s.ai_model_filter.paste(txt)
+                        s.ai_model_selected = 0
+                        return .Redraw
+                    } else if s.show_remotes_picker {
+                        let _ = s.remotes_filter.paste(txt)
+                        s.remotes_selected = 0
+                        return .Redraw
+                    } else if s.show_recent_picker {
+                        let _ = s.recent_filter.paste(txt)
+                        s.recent_selected = 0
+                        return .Redraw
+                    } else if s.show_db_picker {
+                        let _ = s.db_filter.paste(txt)
+                        s.db_picker_selected = 0
+                        return .Redraw
+                    } else if s.show_history {
+                        let _ = s.history_filter.paste(txt)
+                        s.history_selected = 0
+                        return .Redraw
+                    } else if s.focus == .Schema && s.schema_filtering {
+                        let _ = s.schema_filter.paste(txt)
+                        s.selected_table = 0
+                        return .Redraw
+                    } else if s.focus == .Results && s.res_filtering {
+                        let _ = s.res_filter.paste(txt)
+                        s.res_row = 0
+                        clamp_result_cursor(mut s)
+                        return .Redraw
+                    } else if s.focus == .Editor && s.editor_insert {
+                        let _ = s.editor.paste(txt)
+                        return .Redraw
+                    } else if s.focus == .AiInput && s.ai_insert {
+                        let _ = s.ai_input.paste(txt)
+                        return .Redraw
+                    }
+                }
+            }
+            .None
+        },
+        .Key { code, mods, kind, key: _, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            let has_alt = (mods & terminal.MOD_ALT) != 0u8
+
+            // Global quit: Ctrl+Q
+            if has_ctrl && (code == 113u32 || code == 81u32) {
+                return update(mut s, .QuitApp)
+            }
+
+            // Ctrl+C cancels an in-flight ClickHouse query instead of quitting!
+            if has_ctrl && (code == 99u32 || code == 67u32) {
+                if s.query_running {
+                    return update(mut s, .CancelRunningQuery)
+                }
+                return .None
+            }
+
+            // Active modals take priority
+            if s.show_cell_preview {
+                return handle_cell_preview_key(mut s, code, mods)
+            }
+            if s.show_array_drill {
+                return handle_array_drill_key(mut s, code, mods)
+            }
+            if s.show_table_card {
+                return handle_table_card_key(mut s, code, mods)
+            }
+            if s.show_explain {
+                return handle_explain_key(mut s, code, mods)
+            }
+            if s.show_history {
+                return handle_history_key(mut s, code, mods, kind)
+            }
+            if s.show_ai_model_picker {
+                return handle_ai_model_picker_key(mut s, code, mods, kind)
+            }
+            if s.show_ai_effort_picker {
+                return handle_ai_effort_picker_key(mut s, code, mods)
+            }
+            if s.show_remotes_picker {
+                return handle_remotes_picker_key(mut s, code, mods, kind)
+            }
+            if s.show_recent_picker {
+                return handle_recent_picker_key(mut s, code, mods, kind)
+            }
+            if s.show_db_picker {
+                return handle_db_picker_key(mut s, code, mods, kind)
+            }
+            if s.show_help {
+                if code == terminal.KEY_ESCAPE || code == 63u32 || code == 113u32 {
+                    s.show_help = false
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Active leader menu intercepts plain keys
+            if s.leader != .Off {
+                return handle_leader_key(mut s, code)
+            }
+
+            // Global focus navigation & resize: Ctrl+h/j/k/l, Ctrl+Arrows
+            if has_ctrl && !has_alt {
+                if code == 104u32 || code == 72u32 {
+                    move_focus_dir(mut s, 0u8)
+                    return .Redraw
+                } else if code == 106u32 || code == 74u32 {
+                    move_focus_dir(mut s, 1u8)
+                    return .Redraw
+                } else if code == 107u32 || code == 75u32 {
+                    move_focus_dir(mut s, 2u8)
+                    return .Redraw
+                } else if code == 108u32 || code == 76u32 {
+                    move_focus_dir(mut s, 3u8)
+                    return .Redraw
+                } else if code == terminal.KEY_LEFT {
+                    return update(mut s, .ResizePane { dx: -4i16, dy: 0i16 })
+                } else if code == terminal.KEY_RIGHT {
+                    return update(mut s, .ResizePane { dx: 4i16, dy: 0i16 })
+                } else if code == terminal.KEY_DOWN {
+                    return update(mut s, .ResizePane { dx: 0i16, dy: 2i16 })
+                } else if code == terminal.KEY_UP {
+                    return update(mut s, .ResizePane { dx: 0i16, dy: -2i16 })
+                }
+            }
+
+            // Run SQL: F5, or Ctrl+Enter / Alt+Enter (or submit AI when in AiInput)
+            let is_f5 = code == (terminal.KEY_F1 + 4u32)
+            if is_f5 {
+                return update(mut s, .RunQuery)
+            }
+            if code == terminal.KEY_ENTER && (has_ctrl || has_alt) {
+                if s.focus == .AiInput {
+                    return update(mut s, .AskAi)
+                }
+                return update(mut s, .RunQuery)
+            }
+
+            // Schema live filter input mode
+            if s.focus == .Schema && s.schema_filtering {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                    s.schema_filtering = false
+                    return .Redraw
+                }
+                let act = s.schema_filter.handle_key(tui.KeyEvent { code, mods, kind })
+                if act != .None {
+                    s.selected_table = 0
+                    s.schema_scroll = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Results live filter input mode
+            if s.focus == .Results && s.res_filtering {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                    s.res_filtering = false
+                    clamp_result_cursor(mut s)
+                    return .Redraw
+                }
+                let act = s.res_filter.handle_key(tui.KeyEvent { code, mods, kind })
+                if act != .None {
+                    s.res_row = 0
+                    s.res_row_offset = 0
+                    clamp_result_cursor(mut s)
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Editor: Vim INSERT vs NORMAL (Esc NEVER moves focus!)
+            if s.focus == .Editor {
+                if s.editor_insert {
+                    if code == terminal.KEY_ESCAPE {
+                        if !s.ac_candidates.is_empty() {
+                            s.ac_candidates.clear()
+                            return .Redraw
+                        }
+                        s.editor_insert = false
+                        clear_vim_pending(mut s)
+                        sync_active_tab(mut s)
+                        return .Redraw
+                    }
+                    // Tab triggers / cycles schema-aware autocomplete!
+                    if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+                        if !s.ac_candidates.is_empty() {
+                            s.ac_selected = (s.ac_selected + 1) % s.ac_candidates.len()
+                            return .Redraw
+                        }
+                        let (rep_start, _, cands) = complete_sql_at(
+                            s.editor.text(),
+                            s.editor.caret(),
+                            s.tables,
+                            s.db_columns,
+                            s.remotes,
+                        )
+                        if cands.len() == 1 {
+                            let caret = s.editor.caret()
+                            let _ = s.editor.replace_range(rep_start, caret, cands[0].clone())
+                            return .Redraw
+                        } else if cands.len() > 1 {
+                            s.ac_candidates = cands
+                            s.ac_selected = 0
+                            s.ac_replace_start = rep_start
+                            return .Redraw
+                        }
+                        return .None
+                    }
+                    if code == terminal.KEY_ENTER && !has_ctrl && !has_alt {
+                        if accept_autocomplete(mut s) {
+                            return .Redraw
+                        }
+                        let _ = s.editor.insert("\n")
+                        return .Redraw
+                    }
+                    if !s.ac_candidates.is_empty() && (code == terminal.KEY_DOWN || code == terminal.KEY_UP) {
+                        if code == terminal.KEY_DOWN {
+                            s.ac_selected = (s.ac_selected + 1) % s.ac_candidates.len()
+                        } else {
+                            s.ac_selected = if s.ac_selected > 0 { s.ac_selected - 1 } else { s.ac_candidates.len() - 1 }
+                        }
+                        return .Redraw
+                    }
+                    let act = s.editor.handle_key(tui.KeyEvent { code, mods, kind })
+                    if act != .None {
+                        s.ac_candidates.clear()
+                        return .Redraw
+                    }
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    clear_vim_pending(mut s)
+                    return .Redraw
+                }
+                if !has_ctrl && !has_alt && code == 32u32 {
+                    clear_vim_pending(mut s)
+                    s.leader = .Root
+                    return .Redraw
+                }
+                let (handled, entered, tab_delta) = handle_vim_normal(mut s.editor, mut s.vim_pending_d, mut s.vim_pending_g, code, mods)
+                if tab_delta != 0i8 && s.tabs.len() > 1 {
+                    let n = s.tabs.len()
+                    let next_idx = if tab_delta > 0i8 {
+                        (s.active_tab + 1) % n
+                    } else if s.active_tab > 0 {
+                        s.active_tab - 1
+                    } else {
+                        n - 1
+                    }
+                    return update(mut s, .SelectTab { idx: next_idx })
+                }
+                if entered {
+                    s.editor_insert = true
+                }
+                if handled {
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // AI Prompt: Vim INSERT vs NORMAL (Esc NEVER moves focus!)
+            if s.focus == .AiInput {
+                if s.ai_insert {
+                    if code == terminal.KEY_ESCAPE {
+                        s.ai_insert = false
+                        clear_vim_pending(mut s)
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_ENTER && !has_ctrl && !has_alt {
+                        let _ = s.ai_input.insert("\n")
+                        return .Redraw
+                    }
+                    let act = s.ai_input.handle_key(tui.KeyEvent { code, mods, kind })
+                    if act != .None {
+                        return .Redraw
+                    }
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    clear_vim_pending(mut s)
+                    return .Redraw
+                }
+                if !has_ctrl && !has_alt && code == 32u32 {
+                    clear_vim_pending(mut s)
+                    s.leader = .Root
+                    return .Redraw
+                }
+                let (handled, entered, _) = handle_vim_normal(mut s.ai_input, mut s.vim_pending_d, mut s.vim_pending_g, code, mods)
+                if entered {
+                    s.ai_insert = true
+                }
+                if handled {
+                    return .Redraw
+                }
+                return .None
+            }
+
+            // Non-editor panes (Schema, Results, AiOutput): Space opens leader!
+            if !has_ctrl && !has_alt && code == 32u32 {
+                clear_vim_pending(mut s)
+                s.leader = .Root
+                return .Redraw
+            }
+            if !has_ctrl && !has_alt && code == 63u32 {
+                s.show_help = true
+                return .Redraw
+            }
+
+            if s.focus == .Results {
+                return handle_results_key(mut s, code, mods)
+            } else if s.focus == .Schema {
+                if !has_ctrl && !has_alt && code == 47u32 {
+                    return update(mut s, .StartSchemaFilter)
+                }
+                if !has_ctrl && !has_alt && code == 98u32 {
+                    return update(mut s, .OpenDbPicker)
+                }
+                if !has_ctrl && !has_alt && code == 105u32 { // 'i' opens Table Card!
+                    return update(mut s, .OpenTableCard)
+                }
+                if code == terminal.KEY_ESCAPE && !s.schema_filter.is_empty() {
+                    return update(mut s, .ClearSchemaFilter)
+                }
+                let vis = s.visible_tables()
+                let n = vis.len()
+                if n > 0 {
+                    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+                        if s.selected_table + 1 < n { s.selected_table += 1 }
+                        return .Redraw
+                    } else if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+                        if s.selected_table > 0 { s.selected_table -= 1 }
+                        return .Redraw
+                    } else if code == terminal.KEY_ENTER {
+                        let idx = if s.selected_table < n { s.selected_table } else { 0 }
+                        let chosen = vis[idx]
+                        return update(mut s, .SelectTableByName { database: chosen.database.clone(), name: chosen.name.clone() })
+                    }
+                }
+            } else if s.focus == .AiOutput {
+                if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+                    return update(mut s, .ScrollAi { delta: 2 })
+                } else if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+                    return update(mut s, .ScrollAi { delta: -2 })
+                } else if !has_ctrl && code == 121u32 {
+                    return update(mut s, .CopyAi)
+                } else if !has_ctrl && code == 97u32 {
+                    return update(mut s, .ApplyAiSql)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

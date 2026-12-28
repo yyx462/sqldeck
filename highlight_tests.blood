@@ -1,0 +1,106 @@
+namespace sqldeck
+
+test "tokenize_sql identifies keywords, functions, strings, numbers, and comments" {
+    let sql = "SELECT count(id), 'abc' FROM t WHERE x > 42 -- note"
+    let spans = tokenize_sql(sql)
+    assert spans.len() == 7
+    assert spans[0].kind == .Keyword // SELECT
+    assert spans[1].kind == .Func    // count
+    assert spans[2].kind == .StrLit  // 'abc'
+    assert spans[3].kind == .Keyword // FROM
+    assert spans[4].kind == .Keyword // WHERE
+    assert spans[5].kind == .Number  // 42
+    assert spans[6].kind == .Comment // -- note
+}
+
+test "classify_col_type unwraps Nullable and LowCardinality" {
+    assert classify_col_type("Nullable(UInt64)") == .Numeric
+    assert classify_col_type("Decimal(18, 2)") == .Numeric
+    assert classify_col_type("Array(LowCardinality(String))") == .ArrayOrMap
+    assert classify_col_type("Map(String, UInt32)") == .ArrayOrMap
+    assert classify_col_type("DateTime64(3)") == .DateOrTime
+    assert classify_col_type("LowCardinality(String)") == .Text
+}
+
+test "compute_selection_stats computes numeric and distinct aggregates" {
+    let cells: Vec<str> = ["10", "20", "30", "NULL", "20"]
+    let st = compute_selection_stats(cells)
+    assert st.count == 5
+    assert st.non_null == 4
+    assert st.distinct == 4
+    assert st.numeric_count == 4
+    let txt = format_selection_stats(st)
+    assert txt.contains("sum=80")
+    assert txt.contains("avg=20")
+    assert txt.contains("min=10")
+    assert txt.contains("max=30")
+}
+
+test "parse_array_items decodes ClickHouse JSON arrays cleanly" {
+    let items = parse_array_items("[\"a\", 42, null]")
+    assert items is .Some(xs) && xs.len() == 3 && xs[0] == "a" && xs[1] == "42" && xs[2] == "NULL"
+    assert parse_array_items("not an array") == .None
+}
+
+test "complete_sql_at suggests dot-qualified columns, tables, and ClickHouse keywords" {
+    let tbls: Vec<TableInfo> = []
+    tbls.push(TableInfo { database: "default", name: "item_price", engine: "MergeTree", total_rows: 100 })
+    let cols: Vec<TableColumnEntry> = []
+    cols.push(TableColumnEntry { table: "item_price", name: "item_id", col_type: "UInt64" })
+    cols.push(TableColumnEntry { table: "item_price", name: "price_usd", col_type: "Float64" })
+
+    let (st1, pref1, cands1) = complete_sql_at("SELECT item_price.pr", 20, tbls, cols, [])
+    assert st1 == 18
+    assert pref1 == "pr"
+    assert cands1.len() >= 1
+    assert cands1[0] == "price_usd"
+
+    let (_, _, cands2) = complete_sql_at("SELECT * FROM item_", 19, tbls, cols, [])
+    assert cands2.len() >= 1
+    assert cands2[0] == "item_price"
+}
+
+test "tokenize_sql highlights @conn.db.table as Remote and complete_sql_at completes @" {
+    let spans = tokenize_sql("SELECT * FROM @mysql-rw.app.users AS u -- @ignored")
+    let found_remote = for sp in spans {
+        if sp.kind == .Remote {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_remote
+
+    let remotes: Vec<RemoteTarget> = []
+    remotes.push(RemoteTarget {
+        id: "mysql-app",
+        name: "mysql-app",
+        kind: "mysql",
+        remote_host: "10.0.0.20",
+        remote_port: 3306u16,
+        user: "u",
+        password: "p",
+        database: "",
+    })
+    remotes.push(RemoteTarget {
+        id: "ch-analytics",
+        name: "ch-analytics",
+        kind: "clickhouse",
+        remote_host: "10.0.0.12",
+        remote_port: 9000u16,
+        user: "u",
+        password: "p",
+        database: "default",
+    })
+
+    let (st_at, _, cands_at) = complete_sql_at("SELECT * FROM @", 15, [], [], remotes)
+    assert st_at == 14
+    assert cands_at.len() == 2
+    assert cands_at[0] == "@mysql-app."
+    assert cands_at[1] == "@ch-analytics.default."
+
+    let (st_fn, _, cands_fn) = complete_sql_at("SELECT * FROM mysql(@my", 23, [], [], remotes)
+    assert st_fn == 20
+    assert cands_fn.len() == 1
+    assert cands_fn[0] == "@mysql-app"
+}
