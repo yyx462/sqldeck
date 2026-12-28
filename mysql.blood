@@ -1,0 +1,871 @@
+namespace sqldeck
+
+/// Parsed MySQL Server Initial Handshake (Protocol V10) packet.
+@derive(std.Eq)
+pub struct MySqlGreeting {
+    pub protocol_version: u8,
+    pub server_version: str,
+    pub connection_id: u32,
+    pub scramble: Vec<u8>,
+    pub capabilities: u32,
+    pub auth_plugin: str,
+}
+
+priv struct MySqlSock {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
+    conn_id: u32,
+}
+
+/// Computes `mysql_native_password` auth response:
+/// `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`.
+pub fn mysql_native_password_token(password: str, scramble: [u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return []
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let stage1 = std.crypto.sha1(pw_bytes.view_of())
+    let s1_buf = std.bytes.Bytes.with_capacity(20)
+    for i in 0..20 {
+        s1_buf.push_byte(stage1[i])
+    }
+    let stage2 = std.crypto.sha1(s1_buf.view_of())
+
+    let mix = std.bytes.Bytes.with_capacity(scramble.len() + 20)
+    mix.push_bytes(scramble)
+    for i in 0..20 {
+        mix.push_byte(stage2[i])
+    }
+    let stage3 = std.crypto.sha1(mix.view_of())
+
+    let out: Vec<u8> = []
+    for i in 0..20 {
+        out.push(stage1[i] ^ stage3[i])
+    }
+    out
+}
+
+/// Computes `caching_sha2_password` fast-auth scramble token:
+/// `SHA256(password) XOR SHA256(SHA256(SHA256(password)) || scramble)`.
+pub fn caching_sha2_password_token(password: str, scramble: [u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return []
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let stage1 = std.crypto.sha256(pw_bytes.view_of())
+    let s1_buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..32 {
+        s1_buf.push_byte(stage1[i])
+    }
+    let stage2 = std.crypto.sha256(s1_buf.view_of())
+
+    let mix = std.bytes.Bytes.with_capacity(32 + scramble.len())
+    for i in 0..32 {
+        mix.push_byte(stage2[i])
+    }
+    mix.push_bytes(scramble)
+    let stage3 = std.crypto.sha256(mix.view_of())
+
+    let out: Vec<u8> = []
+    for i in 0..32 {
+        out.push(stage1[i] ^ stage3[i])
+    }
+    out
+}
+
+/// Maps MySQL wire column type codes to human-readable type names.
+pub fn mysql_type_name(col_type: u8, flags: u16) -> str {
+    let unsigned = (flags & 0x0020u16) != 0u16
+    let u_sfx = if unsigned { " UNSIGNED" } else { "" }
+    if col_type == 0x00u8 || col_type == 0xF6u8 { "DECIMAL" }
+    else if col_type == 0x01u8 { "TINYINT${u_sfx}" }
+    else if col_type == 0x02u8 { "SMALLINT${u_sfx}" }
+    else if col_type == 0x03u8 { "INT${u_sfx}" }
+    else if col_type == 0x04u8 { "FLOAT" }
+    else if col_type == 0x05u8 { "DOUBLE" }
+    else if col_type == 0x06u8 { "NULL" }
+    else if col_type == 0x07u8 { "TIMESTAMP" }
+    else if col_type == 0x08u8 { "BIGINT${u_sfx}" }
+    else if col_type == 0x09u8 { "MEDIUMINT${u_sfx}" }
+    else if col_type == 0x0Au8 { "DATE" }
+    else if col_type == 0x0Bu8 { "TIME" }
+    else if col_type == 0x0Cu8 { "DATETIME" }
+    else if col_type == 0x0Du8 { "YEAR" }
+    else if col_type == 0x0Fu8 || col_type == 0xFDu8 { "VARCHAR" }
+    else if col_type == 0x10u8 { "BIT" }
+    else if col_type == 0xF5u8 { "JSON" }
+    else if col_type == 0xF7u8 { "ENUM" }
+    else if col_type == 0xF8u8 { "SET" }
+    else if col_type == 0xF9u8 || col_type == 0xFAu8 || col_type == 0xFBu8 || col_type == 0xFCu8 {
+        if (flags & 0x0080u16) != 0u16 { "BLOB" } else { "TEXT" }
+    } else if col_type == 0xFEu8 { "CHAR" }
+    else { "VARCHAR" }
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    if pos + 2 > data.len() {
+        return 0u16
+    }
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    if pos + 4 > data.len() {
+        return 0u32
+    }
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8u32)
+        | (data[pos + 2].to_u32() << 16u32)
+        | (data[pos + 3].to_u32() << 24u32)
+}
+
+/// Reads a MySQL length-encoded integer starting at `pos`, returning `(value, next_pos)`.
+pub fn mysql_read_lenenc_int(data: [u8], pos: u64) -> (u64, u64) {
+    if pos >= data.len() {
+        return (0, pos)
+    }
+    let first = data[pos]
+    if first < 0xFBu8 {
+        (first.to_u64(), pos + 1)
+    } else if first == 0xFCu8 && pos + 3 <= data.len() {
+        let v = data[pos + 1].to_u64() | (data[pos + 2].to_u64() << 8u64)
+        (v, pos + 3)
+    } else if first == 0xFDu8 && pos + 4 <= data.len() {
+        let v = data[pos + 1].to_u64()
+            | (data[pos + 2].to_u64() << 8u64)
+            | (data[pos + 3].to_u64() << 16u64)
+        (v, pos + 4)
+    } else if first == 0xFEu8 && pos + 9 <= data.len() {
+        let lo = read_u32_le(data, pos + 1).to_u64()
+        let hi = read_u32_le(data, pos + 5).to_u64()
+        (lo | (hi << 32u64), pos + 9)
+    } else {
+        (0, pos + 1)
+    }
+}
+
+priv fn bytes_to_lossy_str(slice: [u8]) -> str {
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed => {
+            // Render binary/non-UTF8 cells safely as hex so rows never crash the TUI.
+            let hex = "0123456789abcdef"
+            let cap = if slice.len() > 256 { 256 } else { slice.len() }
+            let out = std.bytes.Bytes.with_capacity(2 + cap * 2)
+            out.push_str("0x")
+            for i in 0..cap {
+                let b = slice[i]
+                out.push_byte(hex.byte((b / 16u8).to_u64()))
+                out.push_byte(hex.byte((b % 16u8).to_u64()))
+            }
+            if slice.len() > 256 {
+                out.push_str("...")
+            }
+            out.to_str() catch { std.Malformed => "<binary>" }
+        }
+    }
+}
+
+priv fn read_lenenc_str(data: [u8], pos: u64) -> (Option<str>, u64) {
+    if pos >= data.len() {
+        return (.None, pos)
+    }
+    if data[pos] == 0xFBu8 {
+        return (.None, pos + 1)
+    }
+    let (slen, after_len) = mysql_read_lenenc_int(data, pos)
+    let end = if after_len + slen <= data.len() { after_len + slen } else { data.len() }
+    let s = bytes_to_lossy_str(data[after_len..end])
+    (.Some(s), end)
+}
+
+/// Parses a MySQL Initial Handshake V10 server greeting packet.
+pub fn parse_mysql_handshake(payload: [u8]) -> MySqlGreeting fails { DbError } {
+    if payload.len() < 15 {
+        fail DbError { message: "MySQL handshake packet too short", status: 0u16 }
+    }
+    if payload[0] == 0xFFu8 {
+        fail parse_mysql_err(payload)
+    }
+    let proto = payload[0]
+    if proto != 10u8 {
+        fail DbError { message: "Unsupported MySQL protocol version ${proto} (expected 10)", status: 0u16 }
+    }
+    let nul_pos: u64 = 1
+    while nul_pos < payload.len() && payload[nul_pos] != 0u8 {
+        nul_pos += 1
+    }
+    if nul_pos >= payload.len() {
+        fail DbError { message: "Malformed MySQL server version string", status: 0u16 }
+    }
+    let server_version = bytes_to_lossy_str(payload[1..nul_pos])
+    let off = nul_pos + 1
+    if off + 13 > payload.len() {
+        fail DbError { message: "Truncated MySQL handshake header", status: 0u16 }
+    }
+    let conn_id = read_u32_le(payload, off)
+    off += 4
+
+    let scramble: Vec<u8> = []
+    for i in 0..8 {
+        scramble.push(payload[off + i])
+    }
+    off += 8
+    // filler byte (0x00)
+    off += 1
+
+    let cap_lo = read_u16_le(payload, off).to_u32()
+    off += 2
+    let cap_hi: u32 = 0u32
+    let auth_data_len: u64 = 0
+    if off + 5 <= payload.len() {
+        // charset (1) + status_flags (2)
+        off += 3
+        cap_hi = read_u16_le(payload, off).to_u32()
+        off += 2
+    }
+    let caps = cap_lo | (cap_hi << 16u32)
+    if off < payload.len() {
+        auth_data_len = payload[off].to_u64()
+        off += 1
+    }
+    // 10 reserved bytes
+    if off + 10 <= payload.len() {
+        off += 10
+    } else {
+        off = payload.len()
+    }
+    // auth_plugin_data_part_2 (at least 13 bytes, last byte is NUL terminator)
+    if (caps & 0x0000_8000u32) != 0u32 && off < payload.len() {
+        let p2_len = if auth_data_len > 8 && (auth_data_len - 8) > 13 { auth_data_len - 8 } else { 13 }
+        let take = if off + p2_len <= payload.len() { p2_len } else { payload.len() - off }
+        let copy_n = if take > 0 && payload[off + take - 1] == 0u8 { take - 1 } else { take }
+        for i in 0..copy_n {
+            scramble.push(payload[off + i])
+        }
+        off += take
+    }
+    let plugin = "mysql_native_password"
+    if (caps & 0x0008_0000u32) != 0u32 && off < payload.len() {
+        let pend = off
+        while pend < payload.len() && payload[pend] != 0u8 {
+            pend += 1
+        }
+        if pend > off {
+            plugin = bytes_to_lossy_str(payload[off..pend])
+        }
+    }
+    MySqlGreeting {
+        protocol_version: proto,
+        server_version,
+        connection_id: conn_id,
+        scramble,
+        capabilities: caps,
+        auth_plugin: plugin,
+    }
+}
+
+/// Parses a MySQL ERR packet (`0xFF`) into `DbError`.
+pub fn parse_mysql_err(payload: [u8]) -> DbError {
+    if payload.len() < 3 {
+        return DbError { message: "MySQL error (malformed ERR packet)", status: 0u16 }
+    }
+    let code = read_u16_le(payload, 1)
+    let msg_start: u64 = 3
+    let sqlstate = ""
+    if payload.len() >= 9 && payload[3] == 35u8 {
+        sqlstate = bytes_to_lossy_str(payload[4..9])
+        msg_start = 9
+    }
+    let msg = if msg_start < payload.len() {
+        bytes_to_lossy_str(payload[msg_start..payload.len()])
+    } else {
+        "Unknown MySQL error"
+    }
+    let full = if sqlstate.is_empty() {
+        "MySQL ${code}: ${msg}"
+    } else {
+        "MySQL ${code} (${sqlstate}): ${msg}"
+    }
+    DbError { message: full, status: code }
+}
+
+/// Builds a MySQL HandshakeResponse41 payload (without the 4-byte packet header).
+pub fn build_mysql_handshake_response(
+    user: str,
+    auth_token: [u8],
+    database: str,
+    plugin: str,
+) -> std.bytes.Bytes {
+    // CLIENT_LONG_PASSWORD (1) | CLIENT_PROTOCOL_41 (0x200) | CLIENT_TRANSACTIONS (0x2000)
+    // | CLIENT_SECURE_CONNECTION (0x8000) | CLIENT_PLUGIN_AUTH (0x80000)
+    // Note: intentionally omit CLIENT_DEPRECATE_EOF so EOF markers (0xFE len < 9) stay unambiguous.
+    let caps: u32 = 0x0008_A201u32
+    if !database.is_empty() {
+        caps = caps | 0x0000_0008u32
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    // capabilities (4 bytes LE)
+    out.push_byte((caps & 0xFFu32).to_u8())
+    out.push_byte(((caps >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((caps >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((caps >> 24u32) & 0xFFu32).to_u8())
+    // max_packet_size = 16 MiB
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // charset = 45 (utf8mb4_general_ci, supported across MySQL 5.7/8.0/MariaDB)
+    out.push_byte(45u8)
+    // 23 zero filler bytes
+    for _ in 0..23 {
+        out.push_byte(0u8)
+    }
+    // username (NUL-terminated)
+    out.push_str(user)
+    out.push_byte(0u8)
+    // auth response (1-byte length + bytes)
+    out.push_byte(auth_token.len().to_u8())
+    out.push_bytes(auth_token)
+    // database (NUL-terminated, if CLIENT_CONNECT_WITH_DB)
+    if !database.is_empty() {
+        out.push_str(database)
+        out.push_byte(0u8)
+    }
+    // client plugin name (NUL-terminated)
+    out.push_str(plugin)
+    out.push_byte(0u8)
+    out
+}
+
+/// Parses a MySQL `ColumnDefinition41` packet into `ColumnMeta`.
+pub fn parse_mysql_column_def(payload: [u8]) -> ColumnMeta {
+    let pos: u64 = 0
+    let (_, p1) = read_lenenc_str(payload, pos) // catalog
+    let (_, p2) = read_lenenc_str(payload, p1)  // schema
+    let (_, p3) = read_lenenc_str(payload, p2)  // table
+    let (_, p4) = read_lenenc_str(payload, p3)  // org_table
+    let (name_opt, p5) = read_lenenc_str(payload, p4) // name
+    let (_, p6) = read_lenenc_str(payload, p5)  // org_name
+    let col_name = name_opt ?? ""
+    let col_type_str = "VARCHAR"
+    // fixed-length block: 0x0c (1) + charset (2) + col_len (4) + type (1) + flags (2) + decimals (1)
+    if p6 + 11 <= payload.len() {
+        let ftype = payload[p6 + 7]
+        let flags = read_u16_le(payload, p6 + 8)
+        col_type_str = mysql_type_name(ftype, flags)
+    }
+    ColumnMeta { name: col_name, col_type: col_type_str }
+}
+
+priv fn compute_auth_token(plugin: str, password: str, scramble: [u8]) -> Vec<u8> {
+    if plugin == "caching_sha2_password" {
+        caching_sha2_password_token(password, scramble)
+    } else {
+        mysql_native_password_token(password, scramble)
+    }
+}
+
+priv fn sock_write_packet(sock: MySqlSock, seq: u8, payload: [u8]) needs { std.sys.Net } fails { DbError } {
+    let n = payload.len()
+    let frame = std.bytes.Bytes.with_capacity(4 + n)
+    frame.push_byte((n & 0xFF).to_u8())
+    frame.push_byte(((n >> 8) & 0xFF).to_u8())
+    frame.push_byte(((n >> 16) & 0xFF).to_u8())
+    frame.push_byte(seq)
+    frame.push_bytes(payload)
+    std.sys.Net.send(sock.fd, frame.view_of()) catch {
+        e => fail DbError { message: "MySQL socket send failed: ${e}", status: 0u16 }
+    }
+}
+
+priv fn sock_ensure_bytes(mut sock: MySqlSock, need: u64) needs { std.sys.Net } fails { DbError } {
+    while sock.rx.len() - sock.rx_pos < need {
+        // Compact consumed prefix before growing buffer on large resultsets.
+        if sock.rx_pos > 16384 {
+            let rem = sock.rx.len() - sock.rx_pos
+            let fresh = std.bytes.Bytes.with_capacity(if rem > 4096 { rem + 4096 } else { 8192 })
+            if rem > 0 {
+                fresh.push_bytes(sock.rx.view_of()[sock.rx_pos..sock.rx.len()])
+            }
+            sock.rx = fresh
+            sock.rx_pos = 0
+        }
+        let got = std.sys.Net.recv(sock.fd, mut sock.rx) catch {
+            e => fail DbError { message: "MySQL socket read failed: ${e}", status: 0u16 }
+        }
+        if got == 0 {
+            fail DbError { message: "MySQL connection closed unexpectedly (EOF)", status: 0u16 }
+        }
+    }
+}
+
+/// Reads one complete MySQL packet (joining >16 MiB split frames automatically), returning `(seq, payload)`.
+priv fn sock_read_packet(mut sock: MySqlSock) -> (u8, std.bytes.Bytes) needs { std.sys.Net } fails { DbError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let last_seq: u8 = 0u8
+    while true {
+        sock_ensure_bytes(mut sock, 4)?
+        let v = sock.rx.view_of()
+        let p = sock.rx_pos
+        let plen = v[p].to_u64() | (v[p + 1].to_u64() << 8) | (v[p + 2].to_u64() << 16)
+        last_seq = v[p + 3]
+        sock.rx_pos += 4
+        if plen > 0 {
+            sock_ensure_bytes(mut sock, plen)?
+            let v2 = sock.rx.view_of()
+            out.push_bytes(v2[sock.rx_pos..(sock.rx_pos + plen)])
+            sock.rx_pos += plen
+        }
+        if plen < 0xFF_FFFF {
+            break
+        }
+    }
+    (last_seq, out)
+}
+
+priv fn resolve_mysql_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { DbError } {
+    let direct: Result<std.sys.SocketAddr, std.Malformed> = try {
+        std.sys.SocketAddr.parse_ip(host, port)?
+    }
+    if direct is .Ok(a) {
+        return a
+    }
+    let resolved = std.sys.Dns.resolve(host) catch {
+        e => fail DbError { message: "MySQL DNS resolve failed for '${host}': ${e}", status: 0u16 }
+    }
+    for ip_txt in resolved {
+        let parsed: Result<std.sys.SocketAddr, std.Malformed> = try {
+            std.sys.SocketAddr.parse_ip(ip_txt, port)?
+        }
+        if parsed is .Ok(a) {
+            return a
+        }
+    }
+    fail DbError { message: "MySQL host '${host}' resolved to no usable IP", status: 0u16 }
+}
+
+priv fn mysql_close(move sock: MySqlSock) needs { std.sys.Net } {
+    let quit = std.bytes.Bytes.with_capacity(5)
+    quit.push_byte(1u8)
+    quit.push_byte(0u8)
+    quit.push_byte(0u8)
+    quit.push_byte(0u8)
+    quit.push_byte(0x01u8)
+    let send_res: Result<(), std.sys.IoError> = try { std.sys.Net.send(sock.fd, quit.view_of())? }
+    if send_res is .Err(_) {
+        std.sys.Net.close_quiet(move sock.fd)
+        return
+    }
+    std.sys.Net.close_quiet(move sock.fd)
+}
+
+priv fn mysql_connect(
+    conn: Connection,
+    database: str,
+) -> MySqlSock needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let addr = resolve_mysql_addr(conn.host, conn.port)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 8i64, nsec: 0i64 })) catch {
+        e => fail DbError { message: "MySQL connect to ${conn.host}:${conn.port} failed: ${e}", status: 0u16 }
+    }
+    let sock = MySqlSock {
+        fd,
+        rx: std.bytes.Bytes.with_capacity(8192),
+        rx_pos: 0,
+        conn_id: 0u32,
+    }
+    let res: Result<(), DbError> = try {
+        let (_, greet_pkt) = sock_read_packet(mut sock)?
+        let greeting = parse_mysql_handshake(greet_pkt.view_of())?
+        sock.conn_id = greeting.connection_id
+
+        let sc_buf = std.bytes.Bytes.with_capacity(greeting.scramble.len())
+        for b in greeting.scramble {
+            sc_buf.push_byte(b)
+        }
+        let chosen_plugin = if greeting.auth_plugin == "caching_sha2_password" {
+            "caching_sha2_password"
+        } else {
+            "mysql_native_password"
+        }
+        let tok_vec = compute_auth_token(chosen_plugin, conn.password, sc_buf.view_of())
+        let tok_buf = std.bytes.Bytes.with_capacity(tok_vec.len())
+        for b in tok_vec {
+            tok_buf.push_byte(b)
+        }
+        let resp_payload = build_mysql_handshake_response(conn.user, tok_buf.view_of(), database, chosen_plugin)
+        sock_write_packet(sock, 1u8, resp_payload.view_of())?
+
+        let (seq2, auth_reply) = sock_read_packet(mut sock)?
+        let av = auth_reply.view_of()
+        if av.len() == 0 {
+            fail DbError { message: "Empty MySQL auth response", status: 0u16 }
+        }
+        if av[0] == 0x00u8 {
+            // OK — authenticated!
+        } else if av[0] == 0xFFu8 {
+            fail parse_mysql_err(av)
+        } else if av[0] == 0xFEu8 {
+            // AuthSwitchRequest: [0xFE][plugin_name NUL][scramble...]
+            let pend: u64 = 1
+            while pend < av.len() && av[pend] != 0u8 {
+                pend += 1
+            }
+            let sw_plugin = bytes_to_lossy_str(av[1..pend])
+            let sw_start = if pend + 1 <= av.len() { pend + 1 } else { av.len() }
+            let sw_end = if av.len() > sw_start && av[av.len() - 1] == 0u8 { av.len() - 1 } else { av.len() }
+            let sw_tok_vec = compute_auth_token(sw_plugin, conn.password, av[sw_start..sw_end])
+            let sw_buf = std.bytes.Bytes.with_capacity(sw_tok_vec.len())
+            for b in sw_tok_vec {
+                sw_buf.push_byte(b)
+            }
+            sock_write_packet(sock, (seq2 + 1u8), sw_buf.view_of())?
+            let (_, final_pkt) = sock_read_packet(mut sock)?
+            let fv = final_pkt.view_of()
+            if fv.len() == 0 || fv[0] == 0xFFu8 {
+                fail parse_mysql_err(fv)
+            }
+            if fv[0] == 0x01u8 && fv.len() >= 2 && fv[1] == 0x03u8 {
+                let (_, ok_pkt) = sock_read_packet(mut sock)?
+                let ov = ok_pkt.view_of()
+                if ov.len() == 0 || ov[0] != 0x00u8 {
+                    fail parse_mysql_err(ov)
+                }
+            } else if fv[0] != 0x00u8 {
+                fail DbError { message: "MySQL auth plugin '${sw_plugin}' requires TLS or full auth", status: 0u16 }
+            }
+        } else if av[0] == 0x01u8 && av.len() >= 2 && av[1] == 0x03u8 {
+            // caching_sha2_password fast auth success -> followed by OK packet
+            let (_, ok_pkt) = sock_read_packet(mut sock)?
+            let ov = ok_pkt.view_of()
+            if ov.len() == 0 || ov[0] != 0x00u8 {
+                fail parse_mysql_err(ov)
+            }
+        } else {
+            fail DbError { message: "MySQL server requested unsupported auth step (0x${av[0]})", status: 0u16 }
+        }
+    }
+    if res is .Err(e) {
+        std.sys.Net.close_quiet(move sock.fd)
+        fail e
+    }
+    sock
+}
+
+priv fn mysql_query_on_sock(
+    mut sock: MySqlSock,
+    sql: str,
+    max_rows: u64,
+) -> QueryResult needs { std.sys.Net } fails { DbError } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail DbError { message: "Empty query", status: 0u16 }
+    }
+    let t0 = std.perf.now_ns()
+    let cmd = std.bytes.Bytes.with_capacity(1 + trimmed.len())
+    cmd.push_byte(0x03u8) // COM_QUERY
+    cmd.push_str(trimmed)
+    sock_write_packet(sock, 0u8, cmd.view_of())?
+
+    let (_, first_pkt) = sock_read_packet(mut sock)?
+    let fv = first_pkt.view_of()
+    if fv.len() == 0 {
+        fail DbError { message: "Empty MySQL response packet", status: 0u16 }
+    }
+    if fv[0] == 0xFFu8 {
+        fail parse_mysql_err(fv)
+    }
+    if fv[0] == 0x00u8 {
+        let (affected, _) = mysql_read_lenenc_int(fv, 1)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        return QueryResult {
+            columns: [],
+            rows: [],
+            elapsed_ms,
+            rows_read: affected,
+            summary: "OK (${affected} rows affected, ${elapsed_ms} ms)",
+        }
+    }
+
+    let (col_count, _) = mysql_read_lenenc_int(fv, 0)
+    let columns: Vec<ColumnMeta> = []
+    let c: u64 = 0
+    while c < col_count {
+        let (_, col_pkt) = sock_read_packet(mut sock)?
+        columns.push(parse_mysql_column_def(col_pkt.view_of()))
+        c += 1
+    }
+    // Consume EOF packet separating column definitions from rows.
+    let (_, eof1) = sock_read_packet(mut sock)?
+    let e1v = eof1.view_of()
+    if e1v.len() > 0 && e1v[0] == 0xFFu8 {
+        fail parse_mysql_err(e1v)
+    }
+
+    let rows: Vec<Vec<str>> = []
+    let capped = false
+    let total_seen: u64 = 0
+    while true {
+        let (_, row_pkt) = sock_read_packet(mut sock)?
+        let rv = row_pkt.view_of()
+        if rv.len() == 0 {
+            break
+        }
+        if rv[0] == 0xFFu8 {
+            fail parse_mysql_err(rv)
+        }
+        if rv[0] == 0xFEu8 && rv.len() < 9 {
+            break
+        }
+        total_seen += 1
+        if max_rows > 0 && rows.len() >= max_rows {
+            capped = true
+            continue
+        }
+        let cells: Vec<str> = []
+        let pos: u64 = 0
+        let ci: u64 = 0
+        while ci < col_count {
+            let (cell_opt, next_pos) = read_lenenc_str(rv, pos)
+            cells.push(cell_opt ?? "NULL")
+            pos = next_pos
+            ci += 1
+        }
+        rows.push(move cells)
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let rc = rows.len()
+    let summary = if capped {
+        "${rc}+ rows capped (${elapsed_ms} ms)"
+    } else {
+        "${rc} rows (${elapsed_ms} ms)"
+    }
+    QueryResult {
+        columns,
+        rows,
+        elapsed_ms,
+        rows_read: total_seen,
+        summary,
+    }
+}
+
+/// Executes a SQL query against a MySQL connection with optional server-enforced read-only mode
+/// and a `query_id` comment tag so `Ctrl+C` can cancel it via `KILL QUERY`.
+pub fn execute_mysql(
+    conn: Connection,
+    database: str,
+    sql: str,
+    readonly: bool,
+    query_id: str,
+    max_rows: u64,
+) -> QueryResult needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let db = if database.is_empty() { conn.database.clone() } else { database.clone() }
+    let sock = mysql_connect(conn, db)?
+    defer mysql_close(move sock)
+    if readonly {
+        let _ = mysql_query_on_sock(mut sock, "SET SESSION TRANSACTION READ ONLY", 0)?
+    }
+    let tagged_sql = if !query_id.is_empty() {
+        "/* sqldeck_qid:${query_id} */ ${sql.trim()}"
+    } else {
+        sql.trim()
+    }
+    mysql_query_on_sock(mut sock, tagged_sql, max_rows)?
+}
+
+/// Cancels an in-flight MySQL query tagged with `/* sqldeck_qid:<query_id> */`.
+pub fn cancel_mysql_query(conn: Connection, query_id: str) needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    if query_id.is_empty() {
+        return
+    }
+    let sock = mysql_connect(conn, "")?
+    defer mysql_close(move sock)
+    let find_q = "SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE '%sqldeck_qid:${escape_sql_str(query_id)}%' AND ID <> CONNECTION_ID() LIMIT 1"
+    let found = mysql_query_on_sock(mut sock, find_q, 1)?
+    if found.rows.len() > 0 && found.rows[0].len() > 0 {
+        let tid = std.num.parse_u64(found.rows[0][0]) catch { std.Malformed => 0, std.Overflow => 0 }
+        if tid > 0 {
+            let _ = mysql_query_on_sock(mut sock, "KILL QUERY ${tid}", 0)?
+        }
+    }
+}
+
+priv fn is_mysql_system_db(name: str) -> bool {
+    name == "information_schema" || name == "mysql" || name == "performance_schema" || name == "sys"
+}
+
+/// Picks a default user database from `SHOW DATABASES` when no database was configured for MySQL.
+pub fn pick_default_mysql_db(dbs: Vec<str>, preferred: str) -> str {
+    if !preferred.trim().is_empty() {
+        for d in dbs {
+            if d == preferred {
+                return preferred.clone()
+            }
+        }
+    }
+    for d in dbs {
+        if !is_mysql_system_db(d) {
+            return d.clone()
+        }
+    }
+    if dbs.len() > 0 { dbs[0].clone() } else { "" }
+}
+
+/// Loads databases, tables, and columns over ONE MySQL connection (avoiding 3x handshake RTTs).
+pub fn load_mysql_schema(
+    conn: Connection,
+    database: str,
+) -> (str, Vec<str>, Vec<TableInfo>, Vec<TableColumnEntry>) needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let sock = mysql_connect(conn, "")?
+    defer mysql_close(move sock)
+
+    let db_res = mysql_query_on_sock(mut sock, "SHOW DATABASES", 1000)?
+    let dbs: Vec<str> = []
+    for row in db_res.rows {
+        if row.len() > 0 {
+            dbs.push(row[0].clone())
+        }
+    }
+    let active_db = pick_default_mysql_db(dbs, if database.is_empty() { conn.database.clone() } else { database.clone() })
+    if active_db.is_empty() {
+        return (active_db, dbs, [], [])
+    }
+
+    let esc_db = escape_sql_str(active_db)
+    let tbl_q = "SELECT TABLE_SCHEMA, TABLE_NAME, coalesce(ENGINE, ''), coalesce(TABLE_ROWS, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '${esc_db}' ORDER BY TABLE_NAME LIMIT 500"
+    let tbl_res = mysql_query_on_sock(mut sock, tbl_q, 500)?
+    let tables: Vec<TableInfo> = []
+    for row in tbl_res.rows {
+        if row.len() >= 4 {
+            let total_rows = std.num.parse_u64(row[3]) catch { std.Malformed => 0, std.Overflow => 0 }
+            tables.push(TableInfo {
+                database: row[0].clone(),
+                name: row[1].clone(),
+                engine: row[2].clone(),
+                total_rows,
+            })
+        }
+    }
+
+    let col_q = "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '${esc_db}' ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 8000"
+    let cols: Vec<TableColumnEntry> = try {
+        let cres = mysql_query_on_sock(mut sock, col_q, 8000)?
+        let out: Vec<TableColumnEntry> = []
+        for row in cres.rows {
+            if row.len() >= 3 {
+                out.push(TableColumnEntry {
+                    table: row[0].clone(),
+                    name: row[1].clone(),
+                    col_type: row[2].clone(),
+                })
+            }
+        }
+        out
+    } catch {
+        DbError { .. } => []
+    }
+    (active_db, dbs, tables, cols)
+}
+
+/// Formats a MySQL `EXPLAIN <sql>` resultset as readable aligned plain text.
+pub fn explain_mysql(
+    conn: Connection,
+    database: str,
+    sql: str,
+) -> str needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail DbError { message: "Empty query to explain", status: 0u16 }
+    }
+    let res = execute_mysql(conn, database, "EXPLAIN ${trimmed}", true, "", 500)?
+    if res.columns.is_empty() {
+        return "(empty EXPLAIN output)"
+    }
+    let lines: Vec<str> = []
+    let ri: u64 = 0
+    while ri < res.rows.len() {
+        lines.push("── Step ${ri + 1} ─────────────────────────────")
+        let row = res.rows[ri]
+        let ci: u64 = 0
+        while ci < res.columns.len() {
+            let val = if ci < row.len() { row[ci].clone() } else { "NULL" }
+            lines.push("  ${res.columns[ci].name}: ${val}")
+            ci += 1
+        }
+        ri += 1
+    }
+    if lines.is_empty() { "(empty EXPLAIN output)" } else { std.text.join(lines, "\n") }
+}
+
+/// Builds a rich MySQL Table Card (DDL + engine/rows/size + columns + 5 sample rows) over ONE socket.
+pub fn fetch_mysql_table_card(
+    conn: Connection,
+    database: str,
+    table: str,
+) -> TableCard needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let sock = mysql_connect(conn, database)?
+    defer mysql_close(move sock)
+    let esc_db = escape_sql_str(database)
+    let esc_tbl = escape_sql_str(table)
+
+    let meta_q = "SELECT coalesce(ENGINE, ''), coalesce(TABLE_ROWS, 0), coalesce(DATA_LENGTH, 0) + coalesce(INDEX_LENGTH, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '${esc_db}' AND TABLE_NAME = '${esc_tbl}' LIMIT 1"
+    let mres = mysql_query_on_sock(mut sock, meta_q, 1)?
+    let engine = ""
+    let total_rows: u64 = 0
+    let total_bytes: u64 = 0
+    if mres.rows.len() > 0 && mres.rows[0].len() >= 3 {
+        let r = mres.rows[0]
+        engine = r[0].clone()
+        total_rows = std.num.parse_u64(r[1]) catch { std.Malformed => 0, std.Overflow => 0 }
+        total_bytes = std.num.parse_u64(r[2]) catch { std.Malformed => 0, std.Overflow => 0 }
+    }
+
+    let ddl: str = try {
+        let dres = mysql_query_on_sock(mut sock, "SHOW CREATE TABLE ${escape_ident(database)}.${escape_ident(table)}", 2)?
+        if dres.rows.len() > 0 && dres.rows[0].len() >= 2 {
+            dres.rows[0][1].clone()
+        } else {
+            "(DDL unavailable)"
+        }
+    } catch {
+        DbError { .. } => "(DDL unavailable)"
+    }
+
+    let cols_q = "SELECT COLUMN_NAME, COLUMN_TYPE, coalesce(COLUMN_DEFAULT, ''), coalesce(COLUMN_COMMENT, '') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '${esc_db}' AND TABLE_NAME = '${esc_tbl}' ORDER BY ORDINAL_POSITION LIMIT 200"
+    let cols_res: Vec<TableCardCol> = try {
+        let cr = mysql_query_on_sock(mut sock, cols_q, 200)?
+        let out: Vec<TableCardCol> = []
+        for row in cr.rows {
+            if row.len() >= 4 {
+                out.push(TableCardCol {
+                    name: row[0].clone(),
+                    col_type: row[1].clone(),
+                    default_expr: row[2].clone(),
+                    comment: row[3].clone(),
+                })
+            }
+        }
+        out
+    } catch {
+        DbError { .. } => []
+    }
+
+    let sample_res: Option<QueryResult> = try {
+        .Some(mysql_query_on_sock(mut sock, "SELECT * FROM ${escape_ident(database)}.${escape_ident(table)} LIMIT 5", 5)?)
+    } catch {
+        DbError { .. } => .None
+    }
+
+    TableCard {
+        database: database.clone(),
+        name: table.clone(),
+        engine,
+        partition_key: "",
+        sorting_key: "",
+        total_rows,
+        total_bytes,
+        ddl,
+        columns: cols_res,
+        sample: sample_res,
+    }
+}

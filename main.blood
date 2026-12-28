@@ -137,7 +137,7 @@ priv fn run_db_worker(
     rx: std.sync.Channel<WorkerReq>,
     ui_tx: std.sync.Sink<AppMsg>,
     waker: terminal.Waker,
-) needs { http.Client, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
     while true {
         let req = rx.recv() catch { std.sync.ChannelClosed => break }
         match req {
@@ -169,8 +169,28 @@ priv fn run_db_worker(
                 std.sync.Sink.release(move done_sink)
                 std.sync.Channel.release(move done)
             },
-            .LoadSchema { conn, database } => {
-                // Run all 3 schema queries concurrently (1 RTT instead of 3 sequential RTTs!).
+            .LoadSchema { conn, database, tunnel_cmd } => {
+                if conn.kind == "mysql" {
+                    let res: Result<(str, Vec<str>, Vec<TableInfo>, Vec<TableColumnEntry>), DbError> = try {
+                        load_mysql_schema(conn, database)?
+                    }
+                    // If user switched to a tunneled MySQL conn before background leasing finished, lease on demand & retry once.
+                    if res is .Err(_) && conn.has_tunnel && !tunnel_cmd.trim().is_empty() {
+                        let _ = lease_tunnels_quiet(tunnel_cmd, [conn.id.clone()])
+                        res = try { load_mysql_schema(conn, database)? }
+                    }
+                    match res {
+                        .Ok((resolved_db, dbs, tables, cols)) => {
+                            let _ = ui_tx.try_send(.SchemaLoaded { active_db: resolved_db, dbs, tables, cols, err: .None })
+                        },
+                        .Err(e) => {
+                            let _ = ui_tx.try_send(.SchemaLoaded { active_db: "", dbs: [], tables: [], cols: [], err: .Some(e.message) })
+                        },
+                    }
+                    let _ = waker.wake()
+                    continue
+                }
+                // ClickHouse: run all 3 schema queries concurrently (1 RTT instead of 3 sequential RTTs!).
                 let dbs_res: Result<Vec<str>, DbError> = .Ok([])
                 let tbls_res: Result<Vec<TableInfo>, DbError> = .Ok([])
                 let cols_res: Result<Vec<TableColumnEntry>, DbError> = .Ok([])
@@ -187,10 +207,26 @@ priv fn run_db_worker(
                     tbls_res = std.tasks.Task.join_ok(move f_tbls)
                     cols_res = std.tasks.Task.join_ok(move f_cols)
                 }
+                if dbs_res is .Err(_) && conn.has_tunnel && !tunnel_cmd.trim().is_empty() {
+                    let _ = lease_tunnels_quiet(tunnel_cmd, [conn.id.clone()])
+                    let rc1 = conn.clone()
+                    let rc2 = conn.clone()
+                    let rc3 = conn.clone()
+                    let rd2 = database.clone()
+                    let rd3 = database.clone()
+                    scope {
+                        let f_dbs = fork { try { list_databases(rc1)? } }
+                        let f_tbls = fork { try { list_tables(rc2, rd2)? } }
+                        let f_cols = fork { try { list_db_columns(rc3, rd3)? } }
+                        dbs_res = std.tasks.Task.join_ok(move f_dbs)
+                        tbls_res = std.tasks.Task.join_ok(move f_tbls)
+                        cols_res = std.tasks.Task.join_ok(move f_cols)
+                    }
+                }
                 let dbs = match dbs_res {
                     .Ok(xs) => xs,
                     .Err(e) => {
-                        let _ = ui_tx.try_send(.SchemaLoaded { dbs: [], tables: [], cols: [], err: .Some(e.message) })
+                        let _ = ui_tx.try_send(.SchemaLoaded { active_db: "", dbs: [], tables: [], cols: [], err: .Some(e.message) })
                         let _ = waker.wake()
                         continue
                     },
@@ -198,7 +234,7 @@ priv fn run_db_worker(
                 let tables = match tbls_res {
                     .Ok(xs) => xs,
                     .Err(e) => {
-                        let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables: [], cols: [], err: .Some(e.message) })
+                        let _ = ui_tx.try_send(.SchemaLoaded { active_db: "", dbs, tables: [], cols: [], err: .Some(e.message) })
                         let _ = waker.wake()
                         continue
                     },
@@ -207,23 +243,29 @@ priv fn run_db_worker(
                     .Ok(xs) => xs,
                     .Err(_) => [],
                 }
-                let _ = ui_tx.try_send(.SchemaLoaded { dbs, tables, cols, err: .None })
+                let _ = ui_tx.try_send(.SchemaLoaded { active_db: "", dbs, tables, cols, err: .None })
                 let _ = waker.wake()
             },
             .ExecSql { conn, database, sql, readonly, query_id, remotes } => {
-                let res: Result<QueryResult, DbError> = try {
-                    execute_clickhouse_with_remotes(
-                        conn,
-                        database,
-                        sql,
-                        ClickHouseUrlOpts {
-                            readonly,
-                            use_json_compact: true,
-                            query_id,
-                            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
-                        },
-                        remotes,
-                    )?
+                let res: Result<QueryResult, DbError> = if conn.kind == "mysql" {
+                    try {
+                        execute_mysql(conn, database, sql, readonly, query_id, DEFAULT_MAX_RESULT_ROWS)?
+                    }
+                } else {
+                    try {
+                        execute_clickhouse_with_remotes(
+                            conn,
+                            database,
+                            sql,
+                            ClickHouseUrlOpts {
+                                readonly,
+                                use_json_compact: true,
+                                query_id,
+                                max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+                            },
+                            remotes,
+                        )?
+                    }
                 }
                 match res {
                     .Ok(qr) => {
@@ -236,8 +278,10 @@ priv fn run_db_worker(
                 let _ = waker.wake()
             },
             .ExplainSql { conn, database, sql, remotes } => {
-                let res: Result<str, DbError> = try {
-                    explain_clickhouse_with_remotes(conn, database, sql, remotes)?
+                let res: Result<str, DbError> = if conn.kind == "mysql" {
+                    try { explain_mysql(conn, database, sql)? }
+                } else {
+                    try { explain_clickhouse_with_remotes(conn, database, sql, remotes)? }
                 }
                 match res {
                     .Ok(txt) => {
@@ -250,8 +294,10 @@ priv fn run_db_worker(
                 let _ = waker.wake()
             },
             .LoadTableCard { conn, database, table } => {
-                let res: Result<TableCard, DbError> = try {
-                    fetch_table_card(conn, database, table)?
+                let res: Result<TableCard, DbError> = if conn.kind == "mysql" {
+                    try { fetch_mysql_table_card(conn, database, table)? }
+                } else {
+                    try { fetch_table_card(conn, database, table)? }
                 }
                 match res {
                     .Ok(card) => {
@@ -317,7 +363,7 @@ priv fn run_util_worker(
     ui_tx: std.sync.Sink<AppMsg>,
     waker: terminal.Waker,
     dl_dir: str,
-) needs { http.Client, std.sys.Process, std.sys.Stdio, std.sys.Fs, terminal.TermWakeSys } {
+) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Fs, terminal.TermWakeSys } {
     while true {
         let req = rx.recv() catch { std.sync.ChannelClosed => break }
         match req {
@@ -325,8 +371,10 @@ priv fn run_util_worker(
                 let _ = lease_tunnels_quiet(tunnel_cmd, ids)
             },
             .CancelQuery { conn, query_id } => {
-                let res: Result<(), DbError> = try {
-                    cancel_clickhouse_query(conn, query_id)?
+                let res: Result<(), DbError> = if conn.kind == "mysql" {
+                    try { cancel_mysql_query(conn, query_id)? }
+                } else {
+                    try { cancel_clickhouse_query(conn, query_id)? }
                 }
                 match res {
                     .Ok(()) => { let _ = ui_tx.try_send(.CancelDone { err: .None }) },
@@ -394,7 +442,7 @@ priv fn run_cli_query(
     remotes: Vec<RemoteTarget>,
     conn_filter: str,
     sql: str,
-) -> u8 needs { http.Client, std.sys.Stdio } {
+) -> u8 needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
     if conns.is_empty() {
         std.sys.Stdio.eprintln("sqldeck: no connections found (run `sqldeck --init` to create starter config)")
         return 1u8
@@ -414,21 +462,30 @@ priv fn run_cli_query(
             return 1u8
         }
     }
-    let res = execute_clickhouse_with_remotes(
-        chosen,
-        chosen.database,
-        sql,
-        ClickHouseUrlOpts {
-            readonly: true,
-            use_json_compact: true,
-            query_id: "",
-            max_result_rows: DEFAULT_MAX_RESULT_ROWS,
-        },
-        remotes,
-    ) catch {
-        e => {
-            std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
-            return 1u8
+    let res = if chosen.kind == "mysql" {
+        execute_mysql(chosen, chosen.database, sql, true, "", DEFAULT_MAX_RESULT_ROWS) catch {
+            e => {
+                std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
+                return 1u8
+            }
+        }
+    } else {
+        execute_clickhouse_with_remotes(
+            chosen,
+            chosen.database,
+            sql,
+            ClickHouseUrlOpts {
+                readonly: true,
+                use_json_compact: true,
+                query_id: "",
+                max_result_rows: DEFAULT_MAX_RESULT_ROWS,
+            },
+            remotes,
+        ) catch {
+            e => {
+                std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
+                return 1u8
+            }
         }
     }
     let hdr: Vec<str> = []
@@ -512,7 +569,13 @@ pub fn main() -> u8 {
                     std.Malformed => DbConfig { connections: [], remotes: [] },
                 }
                 for c in db_cfg.connections {
-                    let proto = if c.use_tls { "https" } else { "http" }
+                    let proto = if c.kind == "mysql" {
+                        "mysql"
+                    } else if c.use_tls {
+                        "https"
+                    } else {
+                        "http"
+                    }
                     std.sys.Stdio.write_out("${c.name}\t${c.id}\t${proto}://${c.host}:${c.port}\t${c.database}\n") catch {
                         std.sys.IoError { .. } => return 1u8
                     }
@@ -555,8 +618,20 @@ pub fn main() -> u8 {
         let keep_secs = app_cfg.tunnel_keep_secs
 
         if !cli_sql.is_empty() {
-            lease_tunnels(tun_cmd, tunnel_ids)
-            defer hand_over_tunnels(tun_cmd, tunnel_ids, keep_secs)
+            // Lease only the target connection's tunnel when --conn is specified (much faster CLI queries!).
+            let cli_tun_ids: Vec<str> = []
+            if !cli_conn.is_empty() {
+                for c in conns {
+                    if (c.name == cli_conn || c.id == cli_conn) && c.has_tunnel {
+                        cli_tun_ids.push(c.id.clone())
+                    }
+                }
+            }
+            if cli_tun_ids.is_empty() {
+                cli_tun_ids = tunnel_ids.clone()
+            }
+            lease_tunnels(tun_cmd, cli_tun_ids)
+            defer hand_over_tunnels(tun_cmd, cli_tun_ids, keep_secs)
             return run_cli_query(conns, remotes, cli_conn, cli_sql)
         }
 

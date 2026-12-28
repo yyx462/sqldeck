@@ -153,13 +153,21 @@ priv fn finalize_section(sec: IniSection) -> Option<Connection> {
     if sec.id.is_empty() {
         return .None
     }
-    let kind = sec.db_type.trim()
-    let is_https = kind == "clickhouse-https"
-    if kind != "clickhouse-http" && !is_https {
+    let raw_kind = sec.db_type.trim()
+    let is_https = raw_kind == "clickhouse-https"
+    let is_ch = raw_kind == "clickhouse-http" || is_https
+    let is_mysql = raw_kind == "mysql"
+    if !is_ch && !is_mysql {
         return .None
     }
     let use_tls = is_https || parse_bool_flag(sec.tls) || sec.scheme.trim() == "https"
-    let default_port = if use_tls { 8443u16 } else { 8123u16 }
+    let default_port = if is_mysql {
+        3306u16
+    } else if use_tls {
+        8443u16
+    } else {
+        8123u16
+    }
     let has_tunnel = !sec.tunnel.trim().is_empty()
     let host = if has_tunnel {
         "127.0.0.1"
@@ -180,11 +188,19 @@ priv fn finalize_section(sec: IniSection) -> Option<Connection> {
         parse_port(sec.port, default_port)
     }
     let db = sec.database.trim()
-    let database = if db.is_empty() { "default" } else { db }
+    let database = if !db.is_empty() {
+        db
+    } else if is_mysql {
+        ""
+    } else {
+        "default"
+    }
+    let conn_kind = if is_mysql { "mysql" } else { "clickhouse" }
+    let conn_name = if is_mysql { sec.id.clone() } else { strip_http_suffix(sec.id) }
     .Some(Connection {
         id: sec.id.clone(),
-        name: strip_http_suffix(sec.id),
-        kind: "clickhouse",
+        name: conn_name,
+        kind: conn_kind,
         host,
         port,
         use_tls,
@@ -270,9 +286,10 @@ priv fn push_remote_candidate(
     }
 }
 
-/// Parses both primary ClickHouse HTTP(S) connections and cross-connection remote targets from INI text.
+/// Parses both primary ClickHouse/MySQL connections and cross-connection remote targets from INI text.
 pub fn parse_db_config(content: str) -> DbConfig {
-    let connections: Vec<Connection> = []
+    let ch_conns: Vec<Connection> = []
+    let mysql_conns: Vec<Connection> = []
     let primary_remotes: Vec<RemoteTarget> = []
     let fallback_remotes: Vec<RemoteTarget> = []
     let cur = empty_section("")
@@ -283,7 +300,11 @@ pub fn parse_db_config(content: str) -> DbConfig {
         }
         if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
             if finalize_section(cur) is .Some(conn) {
-                connections.push(move conn)
+                if conn.kind == "mysql" {
+                    mysql_conns.push(move conn)
+                } else {
+                    ch_conns.push(move conn)
+                }
             }
             push_remote_candidate(mut primary_remotes, mut fallback_remotes, cur)
             let sec_name = line[1..(line.len() - 1)].trim()
@@ -320,9 +341,21 @@ pub fn parse_db_config(content: str) -> DbConfig {
         }
     }
     if finalize_section(cur) is .Some(conn) {
-        connections.push(move conn)
+        if conn.kind == "mysql" {
+            mysql_conns.push(move conn)
+        } else {
+            ch_conns.push(move conn)
+        }
     }
     push_remote_candidate(mut primary_remotes, mut fallback_remotes, cur)
+
+    let connections: Vec<Connection> = []
+    for c in ch_conns {
+        connections.push(c.clone())
+    }
+    for c in mysql_conns {
+        connections.push(c.clone())
+    }
 
     let remotes: Vec<RemoteTarget> = []
     for r in primary_remotes {

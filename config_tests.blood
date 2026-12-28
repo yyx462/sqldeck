@@ -47,7 +47,7 @@ tls = true
 user = dev
 """
     let cfg = parse_db_config(sample)
-    assert cfg.connections.len() == 3
+    assert cfg.connections.len() == 4
 
     assert cfg.connections[0].id == "ch-prod-http"
     assert cfg.connections[0].name == "ch-prod"
@@ -71,6 +71,14 @@ user = dev
     assert cfg.connections[2].port == 8124u16
     assert cfg.connections[2].use_tls
     assert cfg.connections[2].database == "default"
+
+    assert cfg.connections[3].id == "mysql-app"
+    assert cfg.connections[3].name == "mysql-app"
+    assert cfg.connections[3].kind == "mysql"
+    assert cfg.connections[3].host == "127.0.0.1"
+    assert cfg.connections[3].port == 20011u16
+    assert cfg.connections[3].database == ""
+    assert cfg.connections[3].has_tunnel
 }
 
 test "parse_db_config extracts mysql, clickhouse, and postgresql remote targets with server-side host:port" {
@@ -140,7 +148,7 @@ password = solo_p
 database = solo_db
 """
     let cfg = parse_db_config(sample)
-    assert cfg.connections.len() == 2
+    assert cfg.connections.len() == 4
     assert cfg.remotes.len() == 5
 
     assert cfg.remotes[0].name == "ch-prod"

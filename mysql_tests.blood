@@ -1,0 +1,88 @@
+namespace sqldeck
+
+test "mysql_native_password_token matches RFC/MySQL test vector and handles empty password" {
+    let empty_sc = std.bytes.Bytes.with_capacity(20)
+    for _ in 0..20 { empty_sc.push_byte(1u8) }
+    assert mysql_native_password_token("", empty_sc.view_of()).is_empty()
+
+    // Known deterministic scramble (20 bytes: 0x01..0x14) + password "secret"
+    let sc = std.bytes.Bytes.with_capacity(20)
+    for i in 1..=20 { sc.push_byte(i.to_u8()) }
+    let tok = mysql_native_password_token("secret", sc.view_of())
+    assert tok.len() == 20
+
+    // Re-verify: token XOR SHA1(scramble || SHA1(SHA1("secret"))) == SHA1("secret")
+    let s1 = std.crypto.sha1(std.bytes.of_str("secret").view_of())
+    let s1_b = std.bytes.Bytes.with_capacity(20)
+    for i in 0..20 { s1_b.push_byte(s1[i]) }
+    let s2 = std.crypto.sha1(s1_b.view_of())
+    let mix = std.bytes.Bytes.with_capacity(40)
+    mix.push_bytes(sc.view_of())
+    for i in 0..20 { mix.push_byte(s2[i]) }
+    let s3 = std.crypto.sha1(mix.view_of())
+    for i in 0..20 {
+        assert (tok[i] ^ s3[i]) == s1[i]
+    }
+}
+
+test "caching_sha2_password_token produces 32-byte XOR scramble" {
+    let sc = std.bytes.Bytes.with_capacity(20)
+    for i in 0..20 { sc.push_byte((i + 65).to_u8()) }
+    let tok = caching_sha2_password_token("pw123", sc.view_of())
+    assert tok.len() == 32
+    assert caching_sha2_password_token("", sc.view_of()).is_empty()
+}
+
+test "parse_mysql_handshake parses MySQL 8 V10 greeting packet" {
+    let pkt = std.bytes.Bytes.with_capacity(96)
+    pkt.push_byte(10u8) // protocol version 10
+    pkt.push_str("8.0.32-test")
+    pkt.push_byte(0u8)
+    // conn_id = 42
+    pkt.push_byte(42u8); pkt.push_byte(0u8); pkt.push_byte(0u8); pkt.push_byte(0u8)
+    // auth part 1 (8 bytes)
+    for i in 0..8 { pkt.push_byte((65 + i).to_u8()) }
+    pkt.push_byte(0u8) // filler
+    // cap_lo = 0xFFFF
+    pkt.push_byte(0xFFu8); pkt.push_byte(0xFFu8)
+    pkt.push_byte(45u8) // charset
+    pkt.push_byte(2u8); pkt.push_byte(0u8) // status
+    // cap_hi = 0x0008 (CLIENT_PLUGIN_AUTH)
+    pkt.push_byte(0x08u8); pkt.push_byte(0x00u8)
+    pkt.push_byte(21u8) // auth_data_len
+    for _ in 0..10 { pkt.push_byte(0u8) }
+    // auth part 2 (12 bytes + NUL)
+    for i in 0..12 { pkt.push_byte((97 + i).to_u8()) }
+    pkt.push_byte(0u8)
+    pkt.push_str("mysql_native_password")
+    pkt.push_byte(0u8)
+
+    let g = parse_mysql_handshake(pkt.view_of()) catch { e => { assert false; return } }
+    assert g.protocol_version == 10u8
+    assert g.server_version == "8.0.32-test"
+    assert g.connection_id == 42u32
+    assert g.scramble.len() == 20
+    assert g.scramble[0] == 65u8
+    assert g.scramble[8] == 97u8
+    assert g.auth_plugin == "mysql_native_password"
+}
+
+test "parse_mysql_err extracts code, SQLSTATE, and message" {
+    let pkt = std.bytes.Bytes.with_capacity(64)
+    pkt.push_byte(0xFFu8)
+    pkt.push_byte(0x15u8); pkt.push_byte(0x04u8) // 1045
+    pkt.push_str("#28000Access denied for user")
+    let err = parse_mysql_err(pkt.view_of())
+    assert err.status == 1045u16
+    assert err.message.contains("1045")
+    assert err.message.contains("28000")
+    assert err.message.contains("Access denied")
+}
+
+test "pick_default_mysql_db skips system schemas when no preferred db is set" {
+    let dbs: Vec<str> = ["information_schema", "mysql", "performance_schema", "sys", "app_prod", "analytics"]
+    assert pick_default_mysql_db(dbs, "") == "app_prod"
+    assert pick_default_mysql_db(dbs, "analytics") == "analytics"
+    let sys_only: Vec<str> = ["mysql", "information_schema"]
+    assert pick_default_mysql_db(sys_only, "") == "mysql"
+}

@@ -201,6 +201,21 @@ pub fn tokenize_sql(sql: str) -> Vec<SqlSpan> {
 }
 
 /// Classifies a ClickHouse column type (unwrapping `Nullable(...)` / `LowCardinality(...)`).
+priv fn ascii_upper_type(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
 pub fn classify_col_type(col_type: str) -> ColKind {
     let t = col_type.trim()
     while true {
@@ -214,11 +229,21 @@ pub fn classify_col_type(col_type: str) -> ColKind {
         }
         break
     }
-    if t.starts_with("UInt") || t.starts_with("Int") || t.starts_with("Float") || t.starts_with("Decimal") {
+    let u = ascii_upper_type(t)
+    if u.starts_with("UINT")
+        || u.starts_with("INT")
+        || u.starts_with("BIGINT")
+        || u.starts_with("TINYINT")
+        || u.starts_with("SMALLINT")
+        || u.starts_with("MEDIUMINT")
+        || u.starts_with("FLOAT")
+        || u.starts_with("DOUBLE")
+        || u.starts_with("DECIMAL")
+        || u.starts_with("NUMERIC") {
         .Numeric
-    } else if t.starts_with("Array") || t.starts_with("Map") || t.starts_with("Tuple") || t.starts_with("JSON") {
+    } else if u.starts_with("ARRAY") || u.starts_with("MAP") || u.starts_with("TUPLE") || u.starts_with("JSON") {
         .ArrayOrMap
-    } else if t.starts_with("Date") {
+    } else if u.starts_with("DATE") || u.starts_with("TIME") || u.starts_with("YEAR") {
         .DateOrTime
     } else {
         .Text

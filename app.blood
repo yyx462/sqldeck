@@ -41,7 +41,7 @@ pub enum ResultVisual {
 pub enum WorkerReq {
     // DB worker lane
     LeaseTunnels { tunnel_cmd: str, primary_ids: Vec<str>, extra_ids: Vec<str> },
-    LoadSchema { conn: Connection, database: str },
+    LoadSchema { conn: Connection, database: str, tunnel_cmd: str = "" },
     ExecSql { conn: Connection, database: str, sql: str, readonly: bool, query_id: str, remotes: Vec<RemoteTarget> },
     ExplainSql { conn: Connection, database: str, sql: str, remotes: Vec<RemoteTarget> },
     LoadTableCard { conn: Connection, database: str, table: str },
@@ -136,7 +136,7 @@ pub enum AppMsg {
     BootTick,
     TunnelsReady { err: Option<str> },
     DismissBoot,
-    SchemaLoaded { dbs: Vec<str>, tables: Vec<TableInfo>, cols: Vec<TableColumnEntry>, err: Option<str> },
+    SchemaLoaded { active_db: str = "", dbs: Vec<str>, tables: Vec<TableInfo>, cols: Vec<TableColumnEntry>, err: Option<str> },
     QueryDone { sql: str, result: Option<QueryResult>, err: Option<str> },
     ExplainDone { text: Option<str>, err: Option<str> },
     TableCardDone { card: Option<TableCard>, err: Option<str> },
@@ -588,6 +588,14 @@ pub fn AppState.current_conn(s: AppState) -> Option<Connection> {
 
 pub fn AppState.current_conn_name(s: AppState) -> str {
     if s.current_conn() is .Some(c) { c.name } else { "default" }
+}
+
+pub fn AppState.current_conn_dialect(s: AppState) -> str {
+    if s.current_conn() is .Some(c) {
+        if c.kind == "mysql" { "MySQL" } else { "ClickHouse" }
+    } else {
+        "ClickHouse"
+    }
 }
 
 pub fn AppState.theme_label(s: AppState) -> str {
@@ -1090,12 +1098,15 @@ priv fn queue_ask_ai_with_question(mut s: AppState, question: str) {
         return
     }
     let conn_name = s.current_conn_name()
+    let dialect = s.current_conn_dialect()
+    let remotes_hint = if dialect == "MySQL" { "" } else { format_remotes_for_ai(s.remotes) }
     let prompt = build_copilot_prompt(CopilotContext {
         conn_name,
+        dialect,
         database: s.active_db.clone(),
         editor_sql: s.editor.text(),
         schema_hint: s.schema_hint(),
-        remotes_hint: format_remotes_for_ai(s.remotes),
+        remotes_hint,
         last_error: s.last_error.clone(),
         question: q,
     })
@@ -1118,7 +1129,11 @@ priv fn queue_ask_ai_with_question(mut s: AppState, question: str) {
 priv fn queue_load_schema(mut s: AppState) {
     let .Some(conn) = s.current_conn() else { return }
     s.schema_loading = true
-    s.pending_reqs.push(.LoadSchema { conn, database: s.active_db.clone() })
+    s.pending_reqs.push(.LoadSchema {
+        conn,
+        database: s.active_db.clone(),
+        tunnel_cmd: s.boot_tunnel_cmd.clone(),
+    })
 }
 
 priv fn clear_vim_pending(mut s: AppState) {
@@ -1208,7 +1223,9 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 s.schema_filter.clear()
                 s.schema_filtering = false
                 remember_current_target(mut s)
-                set_toast(mut s, "Switched to ${s.connections[idx].name}/${s.active_db}", false)
+                let db_disp = if s.active_db.is_empty() { "(auto)" } else { s.active_db.clone() }
+                let dial = s.current_conn_dialect()
+                set_toast(mut s, "Switched to ${s.connections[idx].name}/${db_disp} (${dial})", false)
                 queue_load_schema(mut s)
             }
             .Redraw
@@ -1981,7 +1998,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             s.boot_phase = .Ready
             .Redraw
         },
-        .SchemaLoaded { dbs, tables, cols, err } => {
+        .SchemaLoaded { active_db, dbs, tables, cols, err } => {
             s.schema_loading = false
             if s.boot_phase == .LoadingSchema {
                 s.boot_phase = .Ready
@@ -1989,10 +2006,18 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             if err is .Some(emsg) {
                 set_toast(mut s, "Schema: ${emsg}", true)
             } else {
+                if !active_db.is_empty() {
+                    s.active_db = active_db
+                }
                 s.databases = dbs
                 s.tables = tables
                 s.db_columns = cols
-                set_toast(mut s, "Loaded ${s.tables.len()} tables (${s.db_columns.len()} cols) in ${s.active_db}", false)
+                remember_current_target(mut s)
+                set_toast(
+                    mut s,
+                    "Loaded ${s.tables.len()} tables (${s.db_columns.len()} cols) in ${s.current_conn_name()}/${s.active_db}",
+                    false,
+                )
             }
             .Redraw
         },

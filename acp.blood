@@ -298,6 +298,7 @@ pub fn extract_sql_block(markdown: str) -> Option<str> {
 
 pub struct CopilotContext {
     pub conn_name: str,
+    pub dialect: str = "ClickHouse",
     pub database: str,
     pub editor_sql: str,
     pub schema_hint: str,
@@ -307,9 +308,10 @@ pub struct CopilotContext {
 }
 
 pub fn build_copilot_prompt(ctx: CopilotContext) -> str {
+    let dialect_lbl = if ctx.dialect.trim().is_empty() { "ClickHouse" } else { ctx.dialect.trim() }
     let out = "You are a concise SQL copilot inside sqldeck, a Vim-native terminal SQL IDE.\n"
-    out.push("Respond with one ```sql block holding the exact ClickHouse SQL, then 1-2 short sentences explaining what to check.\n")
-    out.push("Connection: ${ctx.conn_name} (database: ${ctx.database})\n")
+    out.push("Respond with one ```sql block holding the exact ${dialect_lbl} SQL, then 1-2 short sentences explaining what to check.\n")
+    out.push("Connection: ${ctx.conn_name} (dialect: ${dialect_lbl}, database: ${ctx.database})\n")
     if !ctx.remotes_hint.trim().is_empty() {
         out.push("\n${ctx.remotes_hint.trim()}\n")
     }

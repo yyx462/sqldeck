@@ -265,10 +265,11 @@ priv fn draw_vim_input(
 
 priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
+    let n = s.connections.len()
+    let compact_hdr = v.width() < 142u16 && n > 3
     v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
         v.text("SQLDECK", foreground: th.accent.foreground, bold: true)
         key_tag(mut v, "c")
-        let n = s.connections.len()
         if n == 0 {
             v.text("(no connections — run: sqldeck --init)", foreground: th.warn.foreground)
         } else {
@@ -276,24 +277,37 @@ priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
                 let conn = s.connections[i]
                 let active = i == s.active_conn
                 let label = if active { "[${conn.name}]" } else { conn.name.clone() }
-                let fg = if active { th.accent.foreground } else { th.quiet.foreground }
+                let fg = if active {
+                    th.accent.foreground
+                } else if conn.kind == "mysql" {
+                    th.ok.foreground
+                } else {
+                    th.quiet.foreground
+                }
                 let bg = if active { th.selected } else { th.sunken }
                 pill(mut v, "conn-${i}", label, .SelectConn { idx: i }, fg, bg, active)
             }
         }
         v.spacer(.Fill, .fixed(1))
         if s.zoom_pane.is_some() {
-            pill(mut v, "btn-zoom", "ZOOM[z]", .ToggleZoom, th.warn.foreground, th.raised, true)
+            pill(mut v, "btn-zoom", if compact_hdr { "ZOOM" } else { "ZOOM[z]" }, .ToggleZoom, th.warn.foreground, th.raised, true)
         }
-        pill(mut v, "btn-remotes", "@Rem[cr]", .OpenRemotesPicker, th.warn.foreground, th.raised, false)
-        pill(mut v, "btn-recent", "Jump[o]", .OpenRecentPicker, th.accent.foreground, th.raised, false)
-        pill(mut v, "btn-hist", "Hist[h]", .OpenHistory, th.quiet.foreground, th.raised, false)
-        let ro_label = if s.readonly { "RO[qw]" } else { "RW[qw]" }
+        pill(mut v, "btn-remotes", if compact_hdr { "@Rem" } else { "@Rem[cr]" }, .OpenRemotesPicker, th.warn.foreground, th.raised, false)
+        pill(mut v, "btn-recent", if compact_hdr { "Jump" } else { "Jump[o]" }, .OpenRecentPicker, th.accent.foreground, th.raised, false)
+        pill(mut v, "btn-hist", if compact_hdr { "Hist" } else { "Hist[h]" }, .OpenHistory, th.quiet.foreground, th.raised, false)
+        let ro_label = if compact_hdr {
+            if s.readonly { "RO" } else { "RW" }
+        } else {
+            if s.readonly { "RO[qw]" } else { "RW[qw]" }
+        }
         let ro_fg = if s.readonly { th.ok.foreground } else { th.warn.foreground }
         pill(mut v, "btn-ro", ro_label, .ToggleReadonly, ro_fg, th.raised, true)
-        pill(mut v, "btn-model", "AI:${s.ai_model_badge()}[am]", .OpenAiModelPicker, th.accent.foreground, th.raised, false)
-        pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}[ae]", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
-        pill(mut v, "btn-theme", "${s.theme_label()}[t]", .ToggleTheme, th.quiet.foreground, th.raised, false)
+        let m_lbl = if compact_hdr { "AI:${s.ai_model_badge()}" } else { "AI:${s.ai_model_badge()}[am]" }
+        pill(mut v, "btn-model", m_lbl, .OpenAiModelPicker, th.accent.foreground, th.raised, false)
+        if !compact_hdr {
+            pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}[ae]", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
+        }
+        pill(mut v, "btn-theme", if compact_hdr { s.theme_label() } else { "${s.theme_label()}[t]" }, .ToggleTheme, th.quiet.foreground, th.raised, false)
         pill(mut v, "btn-help", "?", .ToggleHelp, th.quiet.foreground, th.raised, false)
     }
 }
@@ -1525,9 +1539,14 @@ priv fn draw_explain_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
     let mw = modal_dim(v.width(), 112u16, 6u16)
     let mh = modal_dim(v.height(), 30u16, 4u16)
-    tui.kit.modal(mut v, "explain-modal", "ClickHouse EXPLAIN indexes = 1", width: .fixed(mw), height: .fixed(mh)) { mut v =>
+    let exp_title = if s.current_conn_dialect() == "MySQL" {
+        "MySQL EXPLAIN"
+    } else {
+        "ClickHouse EXPLAIN indexes = 1"
+    }
+    tui.kit.modal(mut v, "explain-modal", exp_title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
         if s.explain_loading {
-            v.text("Running EXPLAIN indexes = 1...", foreground: th.quiet.foreground, dim: true)
+            v.text("Running EXPLAIN...", foreground: th.quiet.foreground, dim: true)
         } else {
             v.scroll("explain-scroll", width: .Fill, height: .Fill, offset_y: s.explain_scroll) { mut v =>
                 v.text(s.explain_text, width: .Fill, foreground: th.text.foreground, wrap: true)
@@ -1803,7 +1822,7 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
         let left_status = if !s.toast_msg.is_empty() {
             s.toast_msg.clone()
         } else {
-            "Conn: ${s.current_conn_name()}/${s.active_db}"
+            "${s.current_conn_dialect()}: ${s.current_conn_name()}/${s.active_db}"
         }
         let status_fg = if s.toast_is_err { th.danger.foreground } else { th.text.foreground }
         let term_w = v.width()
