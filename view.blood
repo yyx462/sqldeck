@@ -1381,7 +1381,7 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
     tui.kit.modal(mut v, "help-modal", "SQLDECK Keymap (Esc to close)", width: .fixed(74), height: .Hug) { mut v =>
         v.text("Editor [e] & AI Prompt [aa]: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)
-        v.text("  NORMAL: i/a/o/I/A · hjkl w/b 0/^/$ gg/G x dd u ^R · gt/gT tabs", foreground: th.text.foreground)
+        v.text("  NORMAL: hjkl w/W/e/E/b/B/ge 0/^/$ gg/G f/F/t/T/; % · d/c/y+motion/obj · p/P r J u ^R", foreground: th.text.foreground)
         v.text("  INSERT: Tab schema/@remote autocomplete · F5 / ^↵ run · ^C cancel", foreground: th.text.foreground)
         v.text("Results [r]: Vim cell grid + Array/JSON inspection", foreground: th.accent.foreground, bold: true)
         v.text("  hjkl 0 ^ $ gg G · Enter preview (Array/JSON) · a Array drill-down", foreground: th.text.foreground)

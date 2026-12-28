@@ -1,0 +1,963 @@
+namespace sqldeck
+
+@derive(std.Eq, std.Show, Copy)
+pub enum VimOp {
+    None,
+    Delete,
+    Change,
+    Yank,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum VimSub {
+    None,
+    Go,
+    Replace,
+    FindFwd,
+    FindBwd,
+    TillFwd,
+    TillBwd,
+    Inner,
+    Around,
+}
+
+/// Persistent Vim NORMAL-mode state (orthogonal operator + sub-motion + register + repeat find).
+@derive(std.Eq)
+pub struct VimState {
+    pub op: VimOp,
+    pub sub: VimSub,
+    pub yank_reg: str,
+    pub yank_linewise: bool,
+    pub last_find_code: u32,
+    pub last_find_fwd: bool,
+    pub last_find_till: bool,
+}
+
+pub fn VimState.new() -> VimState {
+    VimState {
+        op: .None,
+        sub: .None,
+        yank_reg: "",
+        yank_linewise: false,
+        last_find_code: 0u32,
+        last_find_fwd: true,
+        last_find_till: false,
+    }
+}
+
+pub fn VimState.clear_pending(mut v: VimState) {
+    v.op = .None
+    v.sub = .None
+}
+
+priv fn vim_synth(mut input: tui.TextInputState, code: u32, mods: u8) {
+    let _ = input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_inline_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+/// 0 = whitespace, 1 = keyword/ident/UTF-8, 2 = punctuation (or 1 for big WORD).
+priv fn char_class(b: u8, big_word: bool) -> u8 {
+    if is_ws(b) {
+        0u8
+    } else if big_word || is_word_byte(b) {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+priv fn next_char_pos(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    if pos >= n {
+        return n
+    }
+    let dec = std.text.decode_char(text, pos)
+    let step = if dec.len > 0 { dec.len } else { 1 }
+    if pos + step <= n { pos + step } else { n }
+}
+
+priv fn prev_char_pos(text: str, pos: u64) -> u64 {
+    if pos == 0 {
+        return 0
+    }
+    let p = pos - 1
+    while p > 0 && !text.is_char_boundary(p) {
+        p -= 1
+    }
+    p
+}
+
+/// Returns `(line_start, line_end_before_nl)` for the line containing byte offset `pos`.
+pub fn vim_line_bounds(text: str, pos: u64) -> (u64, u64) {
+    let n = text.len()
+    let p = if pos <= n { pos } else { n }
+    let start = p
+    while start > 0 && text.byte(start - 1) != 10u8 {
+        start -= 1
+    }
+    let end = p
+    while end < n && text.byte(end) != 10u8 {
+        end += 1
+    }
+    (start, end)
+}
+
+/// First non-blank character on the line containing `pos` (Vim `^` and `I`).
+pub fn vim_first_non_blank(text: str, pos: u64) -> u64 {
+    let (ls, le) = vim_line_bounds(text, pos)
+    let p = ls
+    while p < le && is_inline_ws(text.byte(p)) {
+        p += 1
+    }
+    p
+}
+
+/// Last character on the line containing `pos` (Vim `$` in NORMAL mode).
+pub fn vim_line_last_char(text: str, pos: u64) -> u64 {
+    let (ls, le) = vim_line_bounds(text, pos)
+    if le <= ls {
+        ls
+    } else {
+        prev_char_pos(text, le)
+    }
+}
+
+/// Vim `w` / `W`: start of next word / WORD.
+pub fn vim_next_word_start(text: str, pos: u64, big_word: bool) -> u64 {
+    let n = text.len()
+    if pos >= n {
+        return n
+    }
+    let p = pos
+    let start_cls = char_class(text.byte(p), big_word)
+    if start_cls != 0u8 {
+        while p < n && char_class(text.byte(p), big_word) == start_cls {
+            p = next_char_pos(text, p)
+        }
+    }
+    while p < n && char_class(text.byte(p), big_word) == 0u8 {
+        p = next_char_pos(text, p)
+    }
+    p
+}
+
+/// Vim `e` / `E`: end of current or next word / WORD (inclusive landing index).
+pub fn vim_word_end(text: str, pos: u64, big_word: bool) -> u64 {
+    let n = text.len()
+    if n == 0 || pos >= n {
+        return n
+    }
+    let p = next_char_pos(text, pos)
+    while p < n && char_class(text.byte(p), big_word) == 0u8 {
+        p = next_char_pos(text, p)
+    }
+    if p >= n {
+        return prev_char_pos(text, n)
+    }
+    let cls = char_class(text.byte(p), big_word)
+    let last = p
+    p = next_char_pos(text, p)
+    while p < n && char_class(text.byte(p), big_word) == cls {
+        last = p
+        p = next_char_pos(text, p)
+    }
+    last
+}
+
+/// Vim `b` / `B`: start of current or previous word / WORD.
+pub fn vim_prev_word_start(text: str, pos: u64, big_word: bool) -> u64 {
+    let n = text.len()
+    if n == 0 || pos == 0 {
+        return 0
+    }
+    let p = if pos > n { prev_char_pos(text, n) } else { prev_char_pos(text, pos) }
+    while p > 0 && char_class(text.byte(p), big_word) == 0u8 {
+        p = prev_char_pos(text, p)
+    }
+    if char_class(text.byte(p), big_word) == 0u8 {
+        return 0
+    }
+    let cls = char_class(text.byte(p), big_word)
+    while p > 0 {
+        let prev = prev_char_pos(text, p)
+        if char_class(text.byte(prev), big_word) != cls {
+            break
+        }
+        p = prev
+    }
+    p
+}
+
+/// Vim `ge` / `gE`: end of previous word / WORD.
+pub fn vim_prev_word_end(text: str, pos: u64, big_word: bool) -> u64 {
+    let n = text.len()
+    if n == 0 || pos == 0 {
+        return 0
+    }
+    let p = if pos >= n { prev_char_pos(text, n) } else { pos }
+    let start_cls = char_class(text.byte(p), big_word)
+    if start_cls != 0u8 {
+        while p > 0 && char_class(text.byte(p), big_word) == start_cls {
+            p = prev_char_pos(text, p)
+        }
+        if char_class(text.byte(p), big_word) == start_cls {
+            return 0
+        }
+    }
+    while p > 0 && char_class(text.byte(p), big_word) == 0u8 {
+        p = prev_char_pos(text, p)
+    }
+    p
+}
+
+/// Vim `f`/`F`/`t`/`T`: searches current line for Unicode codepoint `target_code`.
+priv fn vim_find_char_on_line(
+    text: str,
+    pos: u64,
+    target_code: u32,
+    forward: bool,
+    till: bool,
+) -> Option<u64> {
+    let (ls, le) = vim_line_bounds(text, pos)
+    if forward {
+        let p = next_char_pos(text, pos)
+        while p < le {
+            let dec = std.text.decode_char(text, p)
+            if dec.c == target_code {
+                return .Some(if till { prev_char_pos(text, p) } else { p })
+            }
+            p = next_char_pos(text, p)
+        }
+        .None
+    } else {
+        if pos <= ls {
+            return .None
+        }
+        let p = prev_char_pos(text, pos)
+        while true {
+            let dec = std.text.decode_char(text, p)
+            if dec.c == target_code {
+                return .Some(if till { next_char_pos(text, p) } else { p })
+            }
+            if p <= ls {
+                break
+            }
+            p = prev_char_pos(text, p)
+        }
+        .None
+    }
+}
+
+/// Vim `%`: finds matching `()`, `[]`, or `{}` from cursor (or scans forward on current line).
+pub fn vim_match_bracket(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if n == 0 || pos >= n {
+        return .None
+    }
+    let (_, le) = vim_line_bounds(text, pos)
+    let start = pos
+    let b = text.byte(start)
+    let is_br = b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+    if !is_br {
+        // Vim `%` scans forward on current line to find the next bracket
+        let p = pos
+        let found = false
+        while p < le {
+            let c = text.byte(p)
+            if c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 {
+                start = p
+                b = c
+                found = true
+                break
+            }
+            p += 1
+        }
+        if !found {
+            return .None
+        }
+    }
+    let is_open = b == 40u8 || b == 91u8 || b == 123u8
+    let mate: u8 = if b == 40u8 { 41u8 }
+        else if b == 41u8 { 40u8 }
+        else if b == 91u8 { 93u8 }
+        else if b == 93u8 { 91u8 }
+        else if b == 123u8 { 125u8 }
+        else { 123u8 }
+    let depth: u64 = 1
+    if is_open {
+        let p = start + 1
+        while p < n {
+            let c = text.byte(p)
+            if c == b { depth += 1 }
+            else if c == mate {
+                depth -= 1
+                if depth == 0 { return .Some(p) }
+            }
+            p += 1
+        }
+        .None
+    } else {
+        if start == 0 { return .None }
+        let p = start - 1
+        while true {
+            let c = text.byte(p)
+            if c == b { depth += 1 }
+            else if c == mate {
+                depth -= 1
+                if depth == 0 { return .Some(p) }
+            }
+            if p == 0 { break }
+            p -= 1
+        }
+        .None
+    }
+}
+
+/// Computes `(start, end)` byte range for Vim text objects (`iw`/`aw`/`iW`/`aW`, quotes, brackets).
+pub fn vim_text_object_range(text: str, pos: u64, obj_code: u32, around: bool) -> Option<(u64, u64)> {
+    let n = text.len()
+    if n == 0 {
+        return .None
+    }
+    let p = if pos < n { pos } else { prev_char_pos(text, n) }
+
+    // Word / WORD text object (`iw`, `aw`, `iW`, `aW`)
+    if obj_code == 119u32 || obj_code == 87u32 {
+        let big = obj_code == 87u32
+        let cls = char_class(text.byte(p), big)
+        let s = p
+        while s > 0 {
+            let prev = prev_char_pos(text, s)
+            if char_class(text.byte(prev), big) != cls { break }
+            s = prev
+        }
+        let e = next_char_pos(text, p)
+        while e < n && char_class(text.byte(e), big) == cls {
+            e = next_char_pos(text, e)
+        }
+        if around && cls != 0u8 {
+            let e2 = e
+            while e2 < n && is_inline_ws(text.byte(e2)) {
+                e2 += 1
+            }
+            if e2 > e {
+                e = e2
+            } else {
+                while s > 0 && is_inline_ws(text.byte(s - 1)) {
+                    s -= 1
+                }
+            }
+        }
+        return .Some((s, e))
+    }
+
+    // Quote text object on current line (`i'`, `a'`, `i"`, `a"`, `` i` ``, `` a` ``)
+    if obj_code == 39u32 || obj_code == 34u32 || obj_code == 96u32 {
+        let q = obj_code.to_u8()
+        let (ls, le) = vim_line_bounds(text, p)
+        // Collect quote byte offsets on the current line
+        let qs: Vec<u64> = []
+        let k = ls
+        while k < le {
+            if text.byte(k) == q {
+                qs.push(k)
+            }
+            k += 1
+        }
+        if qs.len() < 2 {
+            return .None
+        }
+        // Pick the pair enclosing `p`, or the first pair at/after `p`
+        let pair_i: u64 = 0
+        while pair_i + 1 < qs.len() {
+            let q0 = qs[pair_i]
+            let q1 = qs[pair_i + 1]
+            if (p >= q0 && p <= q1) || q0 >= p {
+                if around {
+                    return .Some((q0, q1 + 1))
+                } else {
+                    return .Some((q0 + 1, q1))
+                }
+            }
+            pair_i += 2
+        }
+        return .None
+    }
+
+    // Delimiter pair text object (`i(`, `a)`, `i[`, `a]`, `i{`, `a}`, `ib`, `iB`)
+    let open: u8 = 0u8
+    let close: u8 = 0u8
+    if obj_code == 40u32 || obj_code == 41u32 || obj_code == 98u32 {
+        open = 40u8
+        close = 41u8
+    } else if obj_code == 91u32 || obj_code == 93u32 {
+        open = 91u8
+        close = 93u8
+    } else if obj_code == 123u32 || obj_code == 125u32 || obj_code == 66u32 {
+        open = 123u8
+        close = 125u8
+    } else {
+        return .None
+    }
+    // Search backward for unmatched `open`
+    let depth: u64 = 0
+    let o_pos: Option<u64> = .None
+    let i = p
+    while true {
+        let b = text.byte(i)
+        if b == open {
+            if depth == 0 {
+                o_pos = .Some(i)
+                break
+            }
+            depth -= 1
+        } else if b == close && i != p {
+            depth += 1
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    let .Some(os) = o_pos else { return .None }
+    // Search forward for matching `close`
+    let fdepth: u64 = 1
+    let j = os + 1
+    while j < n {
+        let b = text.byte(j)
+        if b == open { fdepth += 1 }
+        else if b == close {
+            fdepth -= 1
+            if fdepth == 0 {
+                if around {
+                    return .Some((os, j + 1))
+                } else {
+                    return .Some((os + 1, j))
+                }
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Moves `input`'s caret cleanly to byte offset `target` without recording an undo entry.
+pub fn vim_move_caret(mut input: tui.TextInputState, target: u64) {
+    let text = input.text()
+    let clamped = if target <= text.len() { target } else { text.len() }
+    let cur = input.caret()
+    if cur == clamped {
+        return
+    }
+    if clamped < cur {
+        while input.caret() > clamped {
+            let before = input.caret()
+            vim_synth(mut input, terminal.KEY_LEFT, 0u8)
+            if input.caret() >= before {
+                break
+            }
+        }
+    } else {
+        while input.caret() < clamped {
+            let before = input.caret()
+            vim_synth(mut input, terminal.KEY_RIGHT, 0u8)
+            if input.caret() <= before {
+                break
+            }
+        }
+    }
+}
+
+/// Moves caret left by 1 char when leaving INSERT mode (standard Vim `Esc` behavior).
+pub fn vim_exit_insert(mut input: tui.TextInputState) {
+    let text = input.text()
+    let cur = input.caret()
+    let (ls, _) = vim_line_bounds(text, cur)
+    if cur > ls {
+        vim_move_caret(mut input, prev_char_pos(text, cur))
+    }
+}
+
+priv fn apply_range_op(
+    mut input: tui.TextInputState,
+    mut v: VimState,
+    op: VimOp,
+    start: u64,
+    end: u64,
+    linewise: bool,
+) -> (bool, bool) {
+    let text = input.text()
+    let n = text.len()
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let clo = if lo <= n { lo } else { n }
+    let chi = if hi <= n { hi } else { n }
+    if clo < chi {
+        v.yank_reg = text[clo..chi].clone()
+        v.yank_linewise = linewise
+    }
+    match op {
+        .None => (true, false),
+        .Yank => (true, false),
+        .Delete => {
+            if clo < chi {
+                let _ = input.replace_range(clo, chi, "")
+                // Keep NORMAL cursor inside current line (not past last char)
+                let after = input.text()
+                let (ls, le) = vim_line_bounds(after, input.caret())
+                if input.caret() == le && le > ls {
+                    vim_move_caret(mut input, prev_char_pos(after, le))
+                }
+            }
+            (true, false)
+        },
+        .Change => {
+            if clo < chi {
+                let _ = input.replace_range(clo, chi, "")
+            } else {
+                vim_move_caret(mut input, clo)
+            }
+            (true, true)
+        },
+    }
+}
+
+priv fn delete_or_yank_line(mut input: tui.TextInputState, mut v: VimState, op: VimOp) -> (bool, bool) {
+    let text = input.text()
+    let n = text.len()
+    let (ls, le) = vim_line_bounds(text, input.caret())
+    if op == .Yank {
+        v.yank_reg = "${text[ls..le].clone()}\n"
+        v.yank_linewise = true
+        return (true, false)
+    }
+    if op == .Change {
+        // `cc` / `S`: keep the line, clear its content, preserve leading indent? Clear line & enter INSERT.
+        v.yank_reg = "${text[ls..le].clone()}\n"
+        v.yank_linewise = true
+        let _ = input.replace_range(ls, le, "")
+        return (true, true)
+    }
+    // `dd`: delete whole line including its newline (or preceding newline if last line!)
+    v.yank_reg = "${text[ls..le].clone()}\n"
+    v.yank_linewise = true
+    let del_start = ls
+    let del_end = le
+    if le < n && text.byte(le) == 10u8 {
+        del_end = le + 1
+    } else if ls > 0 && text.byte(ls - 1) == 10u8 {
+        del_start = ls - 1
+    }
+    let _ = input.replace_range(del_start, del_end, "")
+    let after = input.text()
+    let target = vim_first_non_blank(after, input.caret())
+    vim_move_caret(mut input, target)
+    (true, false)
+}
+
+priv fn code_to_str(code: u32) -> Option<str> {
+    if code < 32u32 || code > 126u32 {
+        return .None
+    }
+    let bs = std.bytes.Bytes.with_capacity(1)
+    bs.push_byte(code.to_u8())
+    let s = bs.to_str() catch { std.Malformed => return .None }
+    .Some(s)
+}
+
+priv fn apply_motion_or_op(
+    mut input: tui.TextInputState,
+    mut v: VimState,
+    op: VimOp,
+    target: u64,
+    inclusive: bool,
+) -> (bool, bool) {
+    let text = input.text()
+    let cur = input.caret()
+    if op == .None {
+        vim_move_caret(mut input, target)
+        return (true, false)
+    }
+    if target >= cur {
+        let end = if inclusive && target < text.len() { next_char_pos(text, target) } else { target }
+        apply_range_op(mut input, mut v, op, cur, end, false)
+    } else {
+        apply_range_op(mut input, mut v, op, target, cur, false)
+    }
+}
+
+/// Applies Vim NORMAL motions, operators, and text objects. Returns `(handled, entered_insert, tab_delta)`.
+pub fn handle_vim_normal(
+    mut input: tui.TextInputState,
+    mut v: VimState,
+    code: u32,
+    mods: u8,
+) -> (bool, bool, i8) {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if has_ctrl && (code == 114u32 || code == 82u32) { // Ctrl+r -> redo
+        v.clear_pending()
+        vim_synth(mut input, 121u32, terminal.MOD_CTRL)
+        return (true, false, 0i8)
+    }
+    if has_ctrl {
+        v.clear_pending()
+        return (false, false, 0i8)
+    }
+
+    let text = input.text()
+    let cur = input.caret()
+    let n = text.len()
+
+    // 1. Complete pending sub-states (`r<ch>`, `f/F/t/T<ch>`, `i<obj>`, `a<obj>`, `g<ch>`)
+    if v.sub != .None {
+        let sub = v.sub
+        let op = v.op
+        v.clear_pending()
+        match sub {
+            .Replace => {
+                if cur < n && text.byte(cur) != 10u8 {
+                    if code_to_str(code) is .Some(ch) {
+                        let next_p = next_char_pos(text, cur)
+                        let _ = input.replace_range(cur, next_p, ch)
+                        vim_move_caret(mut input, cur)
+                    }
+                }
+                return (true, false, 0i8)
+            },
+            .FindFwd | .FindBwd | .TillFwd | .TillBwd => {
+                let fwd = sub == .FindFwd || sub == .TillFwd
+                let till = sub == .TillFwd || sub == .TillBwd
+                v.last_find_code = code
+                v.last_find_fwd = fwd
+                v.last_find_till = till
+                if vim_find_char_on_line(text, cur, code, fwd, till) is .Some(pos) {
+                    let (h, ins) = apply_motion_or_op(mut input, mut v, op, pos, fwd)
+                    return (h, ins, 0i8)
+                }
+                return (true, false, 0i8)
+            },
+            .Inner | .Around => {
+                let around = sub == .Around
+                if vim_text_object_range(text, cur, code, around) is .Some((s, e)) {
+                    let (h, ins) = apply_range_op(mut input, mut v, op, s, e, false)
+                    return (h, ins, 0i8)
+                }
+                return (true, false, 0i8)
+            },
+            .Go => {
+                if code == 103u32 { // gg
+                    let target = vim_first_non_blank(text, 0)
+                    let (h, ins) = apply_motion_or_op(mut input, mut v, op, target, false)
+                    return (h, ins, 0i8)
+                } else if code == 101u32 || code == 69u32 { // ge / gE
+                    let target = vim_prev_word_end(text, cur, code == 69u32)
+                    let (h, ins) = apply_motion_or_op(mut input, mut v, op, target, false)
+                    return (h, ins, 0i8)
+                } else if op == .None && code == 116u32 { // gt -> next tab
+                    return (true, false, 1i8)
+                } else if op == .None && code == 84u32 { // gT -> prev tab
+                    return (true, false, -1i8)
+                }
+                return (true, false, 0i8)
+            },
+            .None => (),
+        }
+    }
+
+    // 2. If an operator (`d`/`c`/`y`) is pending, accept doubled linewise op, text-object prefix, or motion
+    if v.op != .None {
+        let op = v.op
+        if (op == .Delete && code == 100u32)
+            || (op == .Change && code == 99u32)
+            || (op == .Yank && code == 121u32) {
+            v.clear_pending()
+            let (h, ins) = delete_or_yank_line(mut input, mut v, op)
+            return (h, ins, 0i8)
+        }
+        if code == 105u32 { // di / ci / yi
+            v.sub = .Inner
+            return (true, false, 0i8)
+        }
+        if code == 97u32 { // da / ca / ya
+            v.sub = .Around
+            return (true, false, 0i8)
+        }
+        if code == 103u32 { // dg / cg / yg
+            v.sub = .Go
+            return (true, false, 0i8)
+        }
+        if code == 102u32 { v.sub = .FindFwd; return (true, false, 0i8) }
+        if code == 70u32  { v.sub = .FindBwd; return (true, false, 0i8) }
+        if code == 116u32 { v.sub = .TillFwd; return (true, false, 0i8) }
+        if code == 84u32  { v.sub = .TillBwd; return (true, false, 0i8) }
+
+        v.clear_pending()
+        if code == 119u32 || code == 87u32 { // w / W (`cw` stops at word end like real Vim!)
+            let big = code == 87u32
+            if op == .Change && cur < n && char_class(text.byte(cur), big) != 0u8 {
+                let end_p = vim_word_end(text, cur, big)
+                let (h, ins) = apply_motion_or_op(mut input, mut v, op, end_p, true)
+                return (h, ins, 0i8)
+            }
+            let (_, le) = vim_line_bounds(text, cur)
+            let raw_t = vim_next_word_start(text, cur, big)
+            let clamped_t = if raw_t > le { le } else { raw_t }
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, clamped_t, false)
+            return (h, ins, 0i8)
+        } else if code == 101u32 || code == 69u32 { // e / E
+            let target = vim_word_end(text, cur, code == 69u32)
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, target, true)
+            return (h, ins, 0i8)
+        } else if code == 98u32 || code == 66u32 { // b / B
+            let target = vim_prev_word_start(text, cur, code == 66u32)
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, target, false)
+            return (h, ins, 0i8)
+        } else if code == 48u32 || code == terminal.KEY_HOME { // 0
+            let (ls, _) = vim_line_bounds(text, cur)
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, ls, false)
+            return (h, ins, 0i8)
+        } else if code == 94u32 { // ^
+            let target = vim_first_non_blank(text, cur)
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, target, false)
+            return (h, ins, 0i8)
+        } else if code == 36u32 || code == terminal.KEY_END { // $
+            let (_, le) = vim_line_bounds(text, cur)
+            let (h, ins) = apply_motion_or_op(mut input, mut v, op, le, false)
+            return (h, ins, 0i8)
+        } else if code == 37u32 { // %
+            if vim_match_bracket(text, cur) is .Some(m) {
+                let (h, ins) = apply_motion_or_op(mut input, mut v, op, m, m >= cur)
+                return (h, ins, 0i8)
+            }
+            return (true, false, 0i8)
+        } else if code == 104u32 || code == terminal.KEY_LEFT {
+            let (ls, _) = vim_line_bounds(text, cur)
+            if cur > ls {
+                let (h, ins) = apply_range_op(mut input, mut v, op, prev_char_pos(text, cur), cur, false)
+                return (h, ins, 0i8)
+            }
+            return (true, false, 0i8)
+        } else if code == 108u32 || code == terminal.KEY_RIGHT {
+            let (_, le) = vim_line_bounds(text, cur)
+            if cur < le {
+                let (h, ins) = apply_range_op(mut input, mut v, op, cur, next_char_pos(text, cur), false)
+                return (h, ins, 0i8)
+            }
+            return (true, false, 0i8)
+        } else if code == 71u32 { // dG / cG / yG
+            let (ls, _) = vim_line_bounds(text, cur)
+            let (h, ins) = apply_range_op(mut input, mut v, op, ls, n, true)
+            return (h, ins, 0i8)
+        }
+        return (true, false, 0i8)
+    }
+
+    // 3. Normal-mode commands with no pending operator
+    // Operator & sub-motion prefixes
+    if code == 100u32 { v.op = .Delete; return (true, false, 0i8) }       // d
+    if code == 99u32  { v.op = .Change; return (true, false, 0i8) }       // c
+    if code == 121u32 { v.op = .Yank; return (true, false, 0i8) }         // y
+    if code == 103u32 { v.sub = .Go; return (true, false, 0i8) }          // g
+    if code == 114u32 { v.sub = .Replace; return (true, false, 0i8) }     // r
+    if code == 102u32 { v.sub = .FindFwd; return (true, false, 0i8) }     // f
+    if code == 70u32  { v.sub = .FindBwd; return (true, false, 0i8) }     // F
+    if code == 116u32 { v.sub = .TillFwd; return (true, false, 0i8) }     // t
+    if code == 84u32  { v.sub = .TillBwd; return (true, false, 0i8) }     // T
+
+    // Repeat char find (`;` / `,`)
+    if (code == 59u32 || code == 44u32) && v.last_find_code != 0u32 {
+        let fwd = if code == 59u32 { v.last_find_fwd } else { !v.last_find_fwd }
+        if vim_find_char_on_line(text, cur, v.last_find_code, fwd, v.last_find_till) is .Some(pos) {
+            vim_move_caret(mut input, pos)
+        }
+        return (true, false, 0i8)
+    }
+
+    // Insert-mode entries
+    if code == 105u32 { // i
+        return (true, true, 0i8)
+    } else if code == 97u32 { // a (never wraps across `\n`!)
+        let (_, le) = vim_line_bounds(text, cur)
+        if cur < le {
+            vim_move_caret(mut input, next_char_pos(text, cur))
+        }
+        return (true, true, 0i8)
+    } else if code == 73u32 { // I (first non-blank char on line)
+        vim_move_caret(mut input, vim_first_non_blank(text, cur))
+        return (true, true, 0i8)
+    } else if code == 65u32 { // A (end of line, before `\n`)
+        let (_, le) = vim_line_bounds(text, cur)
+        vim_move_caret(mut input, le)
+        return (true, true, 0i8)
+    } else if code == 111u32 { // o (open line below)
+        let (_, le) = vim_line_bounds(text, cur)
+        let _ = input.replace_range(le, le, "\n")
+        return (true, true, 0i8)
+    } else if code == 79u32 { // O (open line above)
+        let (ls, _) = vim_line_bounds(text, cur)
+        let _ = input.replace_range(ls, ls, "\n")
+        vim_move_caret(mut input, ls)
+        return (true, true, 0i8)
+    } else if code == 115u32 { // s (substitute char under cursor)
+        let (_, le) = vim_line_bounds(text, cur)
+        if cur < le {
+            let (h, ins) = apply_range_op(mut input, mut v, .Change, cur, next_char_pos(text, cur), false)
+            return (h, ins, 0i8)
+        }
+        return (true, true, 0i8)
+    } else if code == 83u32 { // S (= cc)
+        let (h, ins) = delete_or_yank_line(mut input, mut v, .Change)
+        return (h, ins, 0i8)
+    } else if code == 67u32 { // C (= c$)
+        let (_, le) = vim_line_bounds(text, cur)
+        let (h, ins) = apply_range_op(mut input, mut v, .Change, cur, le, false)
+        return (h, ins, 0i8)
+    } else if code == 68u32 { // D (= d$)
+        let (_, le) = vim_line_bounds(text, cur)
+        let (h, ins) = apply_range_op(mut input, mut v, .Delete, cur, le, false)
+        return (h, ins, 0i8)
+    }
+
+    // Line-bounded horizontal motions (`h`, `l`, `0`, `^`, `$`)
+    if code == 104u32 || code == terminal.KEY_LEFT { // h (stops at line start)
+        let (ls, _) = vim_line_bounds(text, cur)
+        if cur > ls {
+            vim_move_caret(mut input, prev_char_pos(text, cur))
+        }
+        return (true, false, 0i8)
+    } else if code == 108u32 || code == terminal.KEY_RIGHT { // l (stops at last char on line)
+        let last = vim_line_last_char(text, cur)
+        if cur < last {
+            vim_move_caret(mut input, next_char_pos(text, cur))
+        }
+        return (true, false, 0i8)
+    } else if code == 106u32 || code == terminal.KEY_DOWN { // j
+        vim_synth(mut input, terminal.KEY_DOWN, 0u8)
+        let after = input.text()
+        let (ls, le) = vim_line_bounds(after, input.caret())
+        if input.caret() == le && le > ls {
+            vim_move_caret(mut input, prev_char_pos(after, le))
+        }
+        return (true, false, 0i8)
+    } else if code == 107u32 || code == terminal.KEY_UP { // k
+        vim_synth(mut input, terminal.KEY_UP, 0u8)
+        let after = input.text()
+        let (ls, le) = vim_line_bounds(after, input.caret())
+        if input.caret() == le && le > ls {
+            vim_move_caret(mut input, prev_char_pos(after, le))
+        }
+        return (true, false, 0i8)
+    } else if code == 48u32 || code == terminal.KEY_HOME { // 0 (column 0)
+        let (ls, _) = vim_line_bounds(text, cur)
+        vim_move_caret(mut input, ls)
+        return (true, false, 0i8)
+    } else if code == 94u32 { // ^ (first non-blank char)
+        vim_move_caret(mut input, vim_first_non_blank(text, cur))
+        return (true, false, 0i8)
+    } else if code == 36u32 || code == terminal.KEY_END { // $ (last char on line)
+        vim_move_caret(mut input, vim_line_last_char(text, cur))
+        return (true, false, 0i8)
+    }
+
+    // Word / WORD motions (`w`, `W`, `e`, `E`, `b`, `B`) and bracket match (`%`)
+    if code == 119u32 || code == 87u32 { // w / W
+        let target = vim_next_word_start(text, cur, code == 87u32)
+        if target < n {
+            vim_move_caret(mut input, target)
+        } else if n > 0 {
+            vim_move_caret(mut input, vim_line_last_char(text, prev_char_pos(text, n)))
+        }
+        return (true, false, 0i8)
+    } else if code == 101u32 || code == 69u32 { // e / E
+        let target = vim_word_end(text, cur, code == 69u32)
+        if target < n {
+            vim_move_caret(mut input, target)
+        }
+        return (true, false, 0i8)
+    } else if code == 98u32 || code == 66u32 { // b / B
+        let target = vim_prev_word_start(text, cur, code == 66u32)
+        vim_move_caret(mut input, target)
+        return (true, false, 0i8)
+    } else if code == 37u32 { // %
+        if vim_match_bracket(text, cur) is .Some(m) {
+            vim_move_caret(mut input, m)
+        }
+        return (true, false, 0i8)
+    } else if code == 71u32 { // G (first non-blank of last line)
+        let last_p = if n > 0 { prev_char_pos(text, n) } else { 0 }
+        vim_move_caret(mut input, vim_first_non_blank(text, last_p))
+        return (true, false, 0i8)
+    }
+
+    // Single-char & line edits (`x`, `X`, `J`, `p`, `P`, `u`)
+    if code == 120u32 || code == terminal.KEY_DELETE { // x (delete char under cursor on line)
+        let (_, le) = vim_line_bounds(text, cur)
+        if cur < le {
+            let _ = apply_range_op(mut input, mut v, .Delete, cur, next_char_pos(text, cur), false)
+        }
+        return (true, false, 0i8)
+    } else if code == 88u32 { // X (delete char before cursor on line)
+        let (ls, _) = vim_line_bounds(text, cur)
+        if cur > ls {
+            let _ = apply_range_op(mut input, mut v, .Delete, prev_char_pos(text, cur), cur, false)
+        }
+        return (true, false, 0i8)
+    } else if code == 74u32 { // J (join current line with next line)
+        let (_, le) = vim_line_bounds(text, cur)
+        if le < n && text.byte(le) == 10u8 {
+            let next_start = le + 1
+            let trim_end = next_start
+            while trim_end < n && is_inline_ws(text.byte(trim_end)) {
+                trim_end += 1
+            }
+            let sep = if le > 0 && text.byte(le - 1) == 32u8 { "" } else { " " }
+            let _ = input.replace_range(le, trim_end, sep)
+            vim_move_caret(mut input, le)
+        }
+        return (true, false, 0i8)
+    } else if (code == 112u32 || code == 80u32) && !v.yank_reg.is_empty() { // p / P
+        let put_after = code == 112u32
+        if v.yank_linewise {
+            let body = if v.yank_reg.ends_with("\n") && v.yank_reg.len() > 0 {
+                v.yank_reg[0..(v.yank_reg.len() - 1)].clone()
+            } else {
+                v.yank_reg.clone()
+            }
+            let (ls, le) = vim_line_bounds(text, cur)
+            if put_after {
+                let _ = input.replace_range(le, le, "\n${body}")
+                vim_move_caret(mut input, vim_first_non_blank(input.text(), le + 1))
+            } else {
+                let _ = input.replace_range(ls, ls, "${body}\n")
+                vim_move_caret(mut input, vim_first_non_blank(input.text(), ls))
+            }
+        } else {
+            let (_, le) = vim_line_bounds(text, cur)
+            let ins_at = if put_after && cur < le { next_char_pos(text, cur) } else { cur }
+            let _ = input.replace_range(ins_at, ins_at, v.yank_reg)
+            let end_p = ins_at + v.yank_reg.len()
+            if end_p > ins_at {
+                vim_move_caret(mut input, prev_char_pos(input.text(), end_p))
+            }
+        }
+        return (true, false, 0i8)
+    } else if code == 117u32 { // u (undo)
+        vim_synth(mut input, 122u32, terminal.MOD_CTRL)
+        return (true, false, 0i8)
+    }
+
+    (false, false, 0i8)
+}

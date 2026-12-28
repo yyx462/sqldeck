@@ -512,3 +512,28 @@ test "Welcome view renders onboarding card when no connections exist and dismiss
     let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
     assert state.boot_phase == .Ready
 }
+
+test "Editor NORMAL handles e/w/b, f<Space> without triggering leader, and de/ci' operators" {
+    let state = mk_state()
+    state.editor.set_text("SELECT user_id FROM 'demo_tbl'")
+    vim_move_caret(mut state.editor, 0)
+
+    // `e` moves to end of SELECT (5), then end of user_id (13)
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.editor.caret() == 5
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.editor.caret() == 13
+
+    // `f<Space>` finds space without opening Space leader menu!
+    let _ = handle_event(mut state, key(102u32, 0u8), b"")
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    assert state.leader == .Off
+    assert state.editor.caret() == 14
+
+    // `w` moves to FROM (15), `de` deletes FROM cleanly
+    let _ = handle_event(mut state, key(119u32, 0u8), b"")
+    assert state.editor.caret() == 15
+    let _ = handle_event(mut state, key(100u32, 0u8), b"")
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.editor.text() == "SELECT user_id  'demo_tbl'"
+}

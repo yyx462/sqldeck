@@ -182,8 +182,7 @@ pub struct AppState {
     pub active_tab: u64,
     pub editor: tui.TextInputState,
     pub editor_insert: bool,
-    pub vim_pending_d: bool,
-    pub vim_pending_g: bool,
+    pub vim: VimState,
     pub ac_candidates: Vec<str>,
     pub ac_selected: u64,
     pub ac_replace_start: u64,
@@ -455,8 +454,7 @@ pub fn AppState.new_with_storage(
         active_tab: 0,
         editor,
         editor_insert: false,
-        vim_pending_d: false,
-        vim_pending_g: false,
+        vim: VimState.new(),
         ac_candidates: [],
         ac_selected: 0,
         ac_replace_start: 0,
@@ -1054,8 +1052,7 @@ priv fn queue_load_schema(mut s: AppState) {
 }
 
 priv fn clear_vim_pending(mut s: AppState) {
-    s.vim_pending_d = false
-    s.vim_pending_g = false
+    s.vim.clear_pending()
     s.res_pending_y = false
     s.res_pending_g = false
 }
@@ -1872,124 +1869,6 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             .Redraw
         },
     }
-}
-
-priv fn synth(mut input: tui.TextInputState, code: u32, mods: u8) {
-    let _ = input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
-}
-
-/// Applies Vim NORMAL motions/edits. Returns `(handled, entered_insert, tab_delta)`.
-priv fn handle_vim_normal(
-    mut input: tui.TextInputState,
-    mut pending_d: bool,
-    mut pending_g: bool,
-    code: u32,
-    mods: u8,
-) -> (bool, bool, i8) {
-    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
-    if has_ctrl && (code == 114u32 || code == 82u32) { // Ctrl+r -> redo
-        pending_d = false
-        pending_g = false
-        synth(mut input, 121u32, terminal.MOD_CTRL)
-        return (true, false, 0i8)
-    }
-    if has_ctrl {
-        pending_d = false
-        pending_g = false
-        return (false, false, 0i8)
-    }
-    if pending_d {
-        pending_d = false
-        if code == 100u32 { // dd
-            synth(mut input, terminal.KEY_HOME, 0u8)
-            synth(mut input, 107u32, terminal.MOD_CTRL)
-            synth(mut input, terminal.KEY_DELETE, 0u8)
-            return (true, false, 0i8)
-        }
-        return (true, false, 0i8)
-    }
-    if pending_g {
-        pending_g = false
-        if code == 103u32 { // gg
-            let lines = input.line_count()
-            for _ in 0..lines {
-                synth(mut input, terminal.KEY_UP, 0u8)
-            }
-            synth(mut input, terminal.KEY_HOME, 0u8)
-            return (true, false, 0i8)
-        } else if code == 116u32 { // gt -> next tab
-            return (true, false, 1i8)
-        } else if code == 84u32 { // gT -> prev tab
-            return (true, false, -1i8)
-        }
-        return (true, false, 0i8)
-    }
-
-    if code == 105u32 { // i
-        return (true, true, 0i8)
-    } else if code == 97u32 { // a
-        synth(mut input, terminal.KEY_RIGHT, 0u8)
-        return (true, true, 0i8)
-    } else if code == 73u32 { // I
-        synth(mut input, terminal.KEY_HOME, 0u8)
-        return (true, true, 0i8)
-    } else if code == 65u32 { // A
-        synth(mut input, terminal.KEY_END, 0u8)
-        return (true, true, 0i8)
-    } else if code == 111u32 { // o
-        synth(mut input, terminal.KEY_END, 0u8)
-        let _ = input.insert("\n")
-        return (true, true, 0i8)
-    } else if code == 79u32 { // O
-        synth(mut input, terminal.KEY_HOME, 0u8)
-        let _ = input.insert("\n")
-        synth(mut input, terminal.KEY_UP, 0u8)
-        return (true, true, 0i8)
-    } else if code == 104u32 || code == terminal.KEY_LEFT {
-        synth(mut input, terminal.KEY_LEFT, 0u8)
-        return (true, false, 0i8)
-    } else if code == 106u32 || code == terminal.KEY_DOWN {
-        synth(mut input, terminal.KEY_DOWN, 0u8)
-        return (true, false, 0i8)
-    } else if code == 107u32 || code == terminal.KEY_UP {
-        synth(mut input, terminal.KEY_UP, 0u8)
-        return (true, false, 0i8)
-    } else if code == 108u32 || code == terminal.KEY_RIGHT {
-        synth(mut input, terminal.KEY_RIGHT, 0u8)
-        return (true, false, 0i8)
-    } else if code == 119u32 { // w
-        synth(mut input, terminal.KEY_RIGHT, terminal.MOD_ALT)
-        return (true, false, 0i8)
-    } else if code == 98u32 { // b
-        synth(mut input, terminal.KEY_LEFT, terminal.MOD_ALT)
-        return (true, false, 0i8)
-    } else if code == 48u32 || code == 94u32 || code == terminal.KEY_HOME { // 0 / ^
-        synth(mut input, terminal.KEY_HOME, 0u8)
-        return (true, false, 0i8)
-    } else if code == 36u32 || code == terminal.KEY_END { // $
-        synth(mut input, terminal.KEY_END, 0u8)
-        return (true, false, 0i8)
-    } else if code == 120u32 || code == terminal.KEY_DELETE { // x
-        synth(mut input, terminal.KEY_DELETE, 0u8)
-        return (true, false, 0i8)
-    } else if code == 117u32 { // u
-        synth(mut input, 122u32, terminal.MOD_CTRL)
-        return (true, false, 0i8)
-    } else if code == 100u32 { // d
-        pending_d = true
-        return (true, false, 0i8)
-    } else if code == 103u32 { // g
-        pending_g = true
-        return (true, false, 0i8)
-    } else if code == 71u32 { // G
-        let lines = input.line_count()
-        for _ in 0..lines {
-            synth(mut input, terminal.KEY_DOWN, 0u8)
-        }
-        synth(mut input, terminal.KEY_END, 0u8)
-        return (true, false, 0i8)
-    }
-    (false, false, 0i8)
 }
 
 priv fn handle_results_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
@@ -2902,6 +2781,7 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                             return .Redraw
                         }
                         s.editor_insert = false
+                        vim_exit_insert(mut s.editor)
                         clear_vim_pending(mut s)
                         sync_active_tab(mut s)
                         return .Redraw
@@ -2957,12 +2837,12 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                     clear_vim_pending(mut s)
                     return .Redraw
                 }
-                if !has_ctrl && !has_alt && code == 32u32 {
+                if s.vim.sub == .None && s.vim.op == .None && !has_ctrl && !has_alt && code == 32u32 {
                     clear_vim_pending(mut s)
                     s.leader = .Root
                     return .Redraw
                 }
-                let (handled, entered, tab_delta) = handle_vim_normal(mut s.editor, mut s.vim_pending_d, mut s.vim_pending_g, code, mods)
+                let (handled, entered, tab_delta) = handle_vim_normal(mut s.editor, mut s.vim, code, mods)
                 if tab_delta != 0i8 && s.tabs.len() > 1 {
                     let n = s.tabs.len()
                     let next_idx = if tab_delta > 0i8 {
@@ -2988,6 +2868,7 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                 if s.ai_insert {
                     if code == terminal.KEY_ESCAPE {
                         s.ai_insert = false
+                        vim_exit_insert(mut s.ai_input)
                         clear_vim_pending(mut s)
                         return .Redraw
                     }
@@ -3005,12 +2886,12 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                     clear_vim_pending(mut s)
                     return .Redraw
                 }
-                if !has_ctrl && !has_alt && code == 32u32 {
+                if s.vim.sub == .None && s.vim.op == .None && !has_ctrl && !has_alt && code == 32u32 {
                     clear_vim_pending(mut s)
                     s.leader = .Root
                     return .Redraw
                 }
-                let (handled, entered, _) = handle_vim_normal(mut s.ai_input, mut s.vim_pending_d, mut s.vim_pending_g, code, mods)
+                let (handled, entered, _) = handle_vim_normal(mut s.ai_input, mut s.vim, code, mods)
                 if entered {
                     s.ai_insert = true
                 }

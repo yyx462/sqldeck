@@ -1,0 +1,142 @@
+namespace sqldeck
+
+priv fn run_normal_keys(mut input: tui.TextInputState, mut v: VimState, keys: str) -> bool {
+    let entered = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let code = keys.byte(i).to_u32()
+        let (_, ins, _) = handle_vim_normal(mut input, mut v, code, 0u8)
+        if ins {
+            entered = true
+        }
+        i += 1
+    }
+    entered
+}
+
+test "Vim word motions: e, E, w, W, b, B, ge on real SQL with punctuation and @remotes" {
+    let sql = "SELECT count(id) FROM @mysql-app.app.users"
+    let input = tui.TextInputState.multiline().with_text(sql.clone())
+    let v = VimState.new()
+    vim_move_caret(mut input, 0)
+
+    // `e` advances to end of each word/punctuation token
+    let _ = run_normal_keys(mut input, mut v, "e")
+    assert input.caret() == 5 // 'T' of SELECT
+    let _ = run_normal_keys(mut input, mut v, "e")
+    assert input.caret() == 11 // 't' of count
+    let _ = run_normal_keys(mut input, mut v, "e")
+    assert input.caret() == 12 // '('
+    let _ = run_normal_keys(mut input, mut v, "e")
+    assert input.caret() == 14 // 'd' of id
+    let _ = run_normal_keys(mut input, mut v, "e")
+    assert input.caret() == 15 // ')'
+
+    // `E` jumps to end of whitespace-delimited WORD (`FROM`, then `@mysql-app.app.users`)
+    let _ = run_normal_keys(mut input, mut v, "E")
+    assert input.caret() == 20 // 'M' of FROM
+    let _ = run_normal_keys(mut input, mut v, "E")
+    assert input.caret() == sql.len() - 1 // 's' of users
+
+    // `B` jumps to start of current WORD (`@`)
+    let _ = run_normal_keys(mut input, mut v, "B")
+    assert input.caret() == 22 // '@'
+
+    // `ge` jumps to end of previous word (`M` of FROM)
+    let _ = run_normal_keys(mut input, mut v, "ge")
+    assert input.caret() == 20
+
+    // `0` then `w` walks word starts cleanly (`SELECT` -> `count` -> `(` -> `id`)
+    let _ = run_normal_keys(mut input, mut v, "0w")
+    assert input.caret() == 7 // 'c' of count
+    let _ = run_normal_keys(mut input, mut v, "w")
+    assert input.caret() == 12 // '('
+    let _ = run_normal_keys(mut input, mut v, "W")
+    assert input.caret() == 17 // 'F' of FROM
+    let _ = run_normal_keys(mut input, mut v, "b")
+    assert input.caret() == 15 // ')'
+}
+
+test "Vim line bounds: ^ vs 0, I vs i, a at EOL never wraps, h/l stay on current line" {
+    let sql = "   SELECT 1\n   FROM t"
+    let input = tui.TextInputState.multiline().with_text(sql.clone())
+    let v = VimState.new()
+    vim_move_caret(mut input, 0)
+
+    // `^` jumps to first non-blank ('S' at 3), `0` jumps to col 0
+    let _ = run_normal_keys(mut input, mut v, "^")
+    assert input.caret() == 3
+    let _ = run_normal_keys(mut input, mut v, "0")
+    assert input.caret() == 0
+
+    // `h` at col 0 stays at col 0; `$` lands on '1' (10); `l` stays on '1' (does NOT cross `\n`)
+    let _ = run_normal_keys(mut input, mut v, "h")
+    assert input.caret() == 0
+    let _ = run_normal_keys(mut input, mut v, "$$l")
+    assert input.caret() == 10
+
+    // `a` at last char ('1' at 10) moves to EOL (11, before `\n`), NOT line 2!
+    let ins = run_normal_keys(mut input, mut v, "a")
+    assert ins
+    assert input.caret() == 11
+
+    // `I` on line 2 lands on first non-blank ('F' at 15)
+    vim_move_caret(mut input, 12)
+    let ins2 = run_normal_keys(mut input, mut v, "I")
+    assert ins2
+    assert input.caret() == 15
+}
+
+test "Vim operators & text objects: dw, de, cw, ciw, ci', ci(, dd (atomic undo), yy/p, f/;/%, r, J" {
+    // 1. `de` and `cw`
+    let in1 = tui.TextInputState.multiline().with_text("SELECT old_col FROM tbl")
+    let v1 = VimState.new()
+    vim_move_caret(mut in1, 7)
+    let _ = run_normal_keys(mut in1, mut v1, "de")
+    assert in1.text() == "SELECT  FROM tbl"
+    // Single `u` undoes the entire `de`
+    let _ = run_normal_keys(mut in1, mut v1, "u")
+    assert in1.text() == "SELECT old_col FROM tbl"
+
+    // `cw` keeps trailing space (Vim semantics) and enters INSERT
+    vim_move_caret(mut in1, 7)
+    let entered = run_normal_keys(mut in1, mut v1, "cw")
+    assert entered
+    assert in1.text() == "SELECT  FROM tbl"
+
+    // 2. Text objects: `ciw`, `ci'`, `di(`
+    let in2 = tui.TextInputState.multiline().with_text("SELECT count(user_id) WHERE name = 'alice'")
+    let v2 = VimState.new()
+    vim_move_caret(mut in2, 38) // inside 'alice'
+    let e_q = run_normal_keys(mut in2, mut v2, "ci'")
+    assert e_q
+    assert in2.text() == "SELECT count(user_id) WHERE name = ''"
+
+    vim_move_caret(mut in2, 16) // inside (user_id)
+    let _ = run_normal_keys(mut in2, mut v2, "di(")
+    assert in2.text() == "SELECT count() WHERE name = ''"
+
+    // 3. `dd` on last line and `p` paste + single-step undo
+    let in3 = tui.TextInputState.multiline().with_text("SELECT 1\nFROM t\nLIMIT 10")
+    let v3 = VimState.new()
+    let _ = run_normal_keys(mut in3, mut v3, "Gdd")
+    assert in3.text() == "SELECT 1\nFROM t"
+    let _ = run_normal_keys(mut in3, mut v3, "p")
+    assert in3.text() == "SELECT 1\nFROM t\nLIMIT 10"
+    let _ = run_normal_keys(mut in3, mut v3, "uu")
+    assert in3.text() == "SELECT 1\nFROM t\nLIMIT 10"
+
+    // 4. `f`, `;`, `%`, `r`, `J`
+    let in4 = tui.TextInputState.multiline().with_text("SELECT (a + b)\n  FROM t")
+    let v4 = VimState.new()
+    vim_move_caret(mut in4, 0)
+    let _ = run_normal_keys(mut in4, mut v4, "f(")
+    assert in4.caret() == 7
+    let _ = run_normal_keys(mut in4, mut v4, "%")
+    assert in4.caret() == 13 // ')'
+    let _ = run_normal_keys(mut in4, mut v4, "J")
+    assert in4.text() == "SELECT (a + b) FROM t"
+    vim_move_caret(mut in4, 8) // 'a'
+    let _ = run_normal_keys(mut in4, mut v4, "rx")
+    assert in4.text() == "SELECT (x + b) FROM t"
+}

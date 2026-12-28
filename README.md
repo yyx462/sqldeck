@@ -133,7 +133,7 @@ sqldeck --version
 ## Keymap
 
 - **Editor `[e]` & AI Prompt `[aa]`** (Vim NORMAL / INSERT; `Esc` stays in pane):
-  - NORMAL: `i/a/o/O/I/A`, `h/j/k/l`, `w/b`, `0/^/$`, `gg/G`, `x`, `dd`, `u`, `Ctrl+R`, `gt`/`gT` tabs
+  - NORMAL: `i/a/o/O/I/A`, `h/j/k/l`, `w/W/e/E/b/B/ge`, `0/^/$`, `gg/G`, `f/F/t/T/;/,`, `%`, `d/c/y` + motions & text objects (`dw`/`de`/`cw`/`ciw`/`ci'`/`di(`/`dd`/`yy`), `D/C/S/s/x/X/r/J`, `p/P`, `u`/`Ctrl+R`, `gt`/`gT` tabs
   - INSERT: `Tab` schema + `@remote` autocomplete, `F5` / `Ctrl+Enter` run, `Ctrl+C` cancel running query
 - **Results `[r]`** (Vim cell grid):
   - `h/j/k/l`, `0/^/$`, `gg/G`, `PgUp/PgDn` navigate cells (right-aligned numbers, dimmed `NULL`, tinted `Array`/`Map`)
