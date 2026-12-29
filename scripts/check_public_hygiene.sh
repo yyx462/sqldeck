@@ -10,12 +10,17 @@ fail=0
 check_absent() {
     label="$1"
     pattern="$2"
-    hits="$(grep -rnE "$pattern" \
-        --exclude-dir=.git \
-        --exclude-dir=.blood \
-        --exclude-dir=bin \
-        --exclude="check_public_hygiene.sh" \
-        . || true)"
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        hits="$(git ls-files -z | xargs -0 grep -nE "$pattern" -- 2>/dev/null | grep -v '^scripts/check_public_hygiene\.sh:' || true)"
+    else
+        hits="$(grep -rnE "$pattern" \
+            --exclude-dir=.git \
+            --exclude-dir=.blood \
+            --exclude-dir=bin \
+            --exclude=".git" \
+            --exclude="check_public_hygiene.sh" \
+            . || true)"
+    fi
     if [ -n "$hits" ]; then
         echo "FAIL [$label]:"
         echo "$hits"

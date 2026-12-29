@@ -1,6 +1,6 @@
 namespace sqldeck
 
-pub const APP_VERSION: str = "0.4.0"
+pub const APP_VERSION: str = "0.4.1"
 
 /// Standard RFC 4648 base64 encoder for terminal OSC 52 clipboard fallback.
 pub fn base64_encode(input: [u8]) -> str {
