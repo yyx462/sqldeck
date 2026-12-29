@@ -7,13 +7,14 @@
 
 `sqldeck` brings a full multi-pane SQL workbench to your terminal: schema browser, Vim modal editor with schema-aware autocomplete, type-aligned results grid with visual selection stats and Array/JSON drill-down, **zero-credential cross-database joins**, and a vendor-agnostic **ACP (Agent Client Protocol)** AI copilot sidebar.
 
-> **Engine status:** ClickHouse-first primary engine today (HTTP & HTTPS / ClickHouse Cloud), with federated cross-connection querying into **MySQL**, **ClickHouse**, and **PostgreSQL** via `@remote` macros.
+> **Engine status:** Native **ClickHouse** (HTTP & HTTPS / ClickHouse Cloud) and pure-Blood **MySQL** (Wire Protocol v10 — zero local `mysql` CLI required) primary connections, plus federated cross-connection querying into **MySQL**, **ClickHouse**, and **PostgreSQL** via `@remote` macros.
 
 ---
 
 ## Why sqldeck?
 
-- **Vim-first, DataGrip-class workflow:** Modal NORMAL/INSERT editing (`hjkl`, `w/b`, `dd`, `u`/`Ctrl+R`, `gt`/`gT` tabs), `<Space>` Neovim-style leader menu, cell-level results grid with `v`/`V` live selection stats (`n`, `uniq`, `sum`, `avg`, `min`, `max`), Table Cards (columns + keys + sample rows), and `EXPLAIN indexes = 1`.
+- **Vim-first, DataGrip-class workflow:** Full Vim NORMAL/INSERT editing (`hjkl`, `w/W/e/E/b/B/ge`, `f/F/t/T/;`, `%`, `d/c/y` + motions & text objects, `u`/`Ctrl+R`, `gt`/`gT` tabs), auto-wrap / no-wrap with dynamic viewport cursor tracking (`Space l`), DataGrip-style **statement-at-cursor** execution (`F5` / `Space r`) and `EXPLAIN` (`F6` / `Space x`), per-connection tab & DB memory, cell-level results grid with `v`/`V` live selection stats (`n`, `uniq`, `sum`, `avg`, `min`, `max`), Table Cards (columns + DDL + sample rows), and clickable **Full / Copy / Paste** actions so text is never trapped behind `…`.
+- **1-hop unified Conn + DB switching (`Space c`):** One fuzzy switcher across all ClickHouse and MySQL connections and their cached databases (multi-token search like `mysql app`, `Tab` to filter by connection) — skip separate connection and database pickers.
 - **Zero-credential cross-connection SQL (`@conn.db.table`):** Join ClickHouse analytics with MySQL user tables or another ClickHouse cluster without ever pasting passwords into SQL, history, tabs, or AI prompts:
   ```sql
   SELECT e.user_id, u.email, count() AS events
@@ -24,8 +25,8 @@
   LIMIT 50
   ```
   `sqldeck` expands `@conn.db.table` (and `mysql(@conn, ...)` / `remote(@conn, ...)` / `postgresql(@conn, ...)`) in memory at execution time using your local `connections.ini`, and scrubs passwords from any database error or `EXPLAIN` output.
-- **Vendor-agnostic ACP AI Copilot (`Space a m` / `Space a e`):** Connects to any stdio [Agent Client Protocol (ACP)](https://agentclientprotocol.com) agent (default: `opencode acp`, configurable via `config.ini` or `SQLDECK_ACP_CMD`). Dynamically discovers available models and effort/thought levels directly from ACP `configOptions`—zero hardcoded vendor lock-in.
-- **Instant startup, zero runtime dependencies:** Compiles to one native binary with a keep-alive HTTP/TLS reactor, 3 parallel workers (DB / AI / Utility), and cross-platform clipboard (`pbcopy` / `wl-copy` / `xclip` / `xsel` / OSC 52 over SSH).
+- **Vendor-agnostic ACP AI Copilot (`Space a` / `Space A`):** Connects to any stdio [Agent Client Protocol (ACP)](https://agentclientprotocol.com) agent (default: `opencode acp`, configurable via `config.ini` or `SQLDECK_ACP_CMD`). Automatically adapts SQL dialect (**ClickHouse** vs **MySQL**) and dynamically discovers available models and effort/thought levels directly from ACP `configOptions`—zero hardcoded vendor lock-in.
+- **Instant startup, zero runtime dependencies:** Compiles to one native binary with a keep-alive HTTP/TLS reactor, pure-Blood MySQL wire protocol v10 client, parallel 1-RTT schema loading, 3 parallel workers (DB / AI / Utility), and cross-platform clipboard read/write (`pbcopy`/`pbpaste`, `wl-copy`/`wl-paste`, `xclip`/`xsel`, OSC 52 over SSH).
 
 ---
 
@@ -132,24 +133,19 @@ sqldeck --version
 
 ## Keymap
 
-- **Editor `[e]` & AI Prompt `[aa]`** (Vim NORMAL / INSERT; `Esc` stays in pane):
+- **1-Hop `<Space>` Leader** (`Ctrl+Q` quit · `Ctrl+h/j/k/l` move pane focus):
+  - `Space r` / `F5` run statement at cursor · `Space x` / `F6` **EXPLAIN** statement at cursor (`EXPLAIN indexes = 1` on ClickHouse, `EXPLAIN` on MySQL)
+  - `Space c` **Unified Conn + DB** fuzzy picker (`Tab` filter conn) · `Space @` **Remotes** picker (`Enter` insert `@conn.`, `Tab` discover remote tables) · `Space 1..9` direct connection jump
+  - `Space s` focus/open Schema · `Space a` focus/open AI Prompt · `Space A` AI actions (`m` model · `e` effort · `r` presets · `p` apply SQL · `s` ask selection · `v` EXPLAIN AI SQL · `n` new)
+  - `Space t` toggle focused sidebar · `Space z` zoom pane · `Space y` copy focused pane · `Space f` expand full focused pane · `Space m` inspect full status/error message
+  - `Space h` query history · `Space w` RO/RW toggle · `Space l` toggle editor auto-wrap / no-wrap · `Space b` tabs (`n` new · `x` close · `c` clear · `1..9`) · `Space ,` settings (`t` theme · `e` export CSV · `h/j/k/l` resize) · `Space ?` help
+- **Editor & AI Prompt** (Vim NORMAL / INSERT; `Esc` stays in pane):
   - NORMAL: `i/a/o/O/I/A`, `h/j/k/l`, `w/W/e/E/b/B/ge`, `0/^/$`, `gg/G`, `f/F/t/T/;/,`, `%`, `d/c/y` + motions & text objects (`dw`/`de`/`cw`/`ciw`/`ci'`/`di(`/`dd`/`yy`), `D/C/S/s/x/X/r/J`, `p/P`, `u`/`Ctrl+R`, `gt`/`gT` tabs
-  - INSERT: `Tab` schema + `@remote` autocomplete, `F5` / `Ctrl+Enter` run, `Ctrl+C` cancel running query
-- **Results `[r]`** (Vim cell grid):
-  - `h/j/k/l`, `0/^/$`, `gg/G`, `PgUp/PgDn` navigate cells (right-aligned numbers, dimmed `NULL`, tinted `Array`/`Map`)
-  - `Enter` / `K` Cell Preview (pretty JSON/Array/Map, `h/l` prev/next col, `y` raw, `Y` pretty)
-  - `a` Array Drill-down (`y` copy item, `J` generates `ARRAY JOIN` SQL)
-  - `w`/`W` expand col(s), `e`/`E` expand/collapse row inline, `/` filter rows
-  - `y` copy cell, `yy` copy row TSV, `v`/`V` visual select with live stats + `y` copy range
-- **Schema `[dd]`:** `/` filter tables, `b` DB picker, `i` Table Card (columns + keys + 5 sample rows), `Enter` preview query
-- **Leader `<Space>`:**
-  - `Space d`: `d` focus · `t` toggle · `b` DB picker · `i` Table Card · `/` grep tables
-  - `Space a`: `a` prompt · `o` output · `t` toggle · `m` **ACP Model picker** · `e` **ACP Effort picker** · `r` local presets · `p` apply SQL · `s` ask about selection · `v` EXPLAIN AI SQL · `n` new
-  - `Space q`: `r` run · `e` `EXPLAIN indexes = 1` · `c` clear · `w` RO/RW toggle · `l` toggle editor auto-wrap / no-wrap
-  - `Space c`: `r` (or `Space @`) **Remotes picker** (`Enter` insert `@conn.`, `Tab` discover remote tables) · `h` (or `Space o`) recent `conn/db` picker · `1..9` switch connection
-  - `Space b`: `n` new autosaved tab · `x` close · `1..9` switch
-  - `Space y`: `c` cell · `r` row · `t` TSV · `f` export CSV · `a` AI · `s` SQL
-  - `Space h` history · `Space z` zoom pane · `Space w h/j/k/l` resize · `Space t` theme · `Space ?` help · `Ctrl+Q` quit
+  - INSERT: `Tab` schema + `@remote` autocomplete, `F5` / `Ctrl+Enter` run statement at cursor, `F6` EXPLAIN, `Ctrl+C` cancel running query
+- **Focused Pane Single-Key Shortcuts:**
+  - **Schema:** `Enter` preview & immediately run `LIMIT 50` · `e` load SQL only · `i` Table Card (DDL + columns + 5 sample rows) · `/` grep tables · `y` copy `db.table` · `t` hide Schema
+  - **Results:** `h/j/k/l`, `0/^/$`, `gg/G`, `PgUp/PgDn` navigate · `Enter` / `K` Cell Preview (JSON/Array/Map) · `a` Array Drill-down · `w`/`W` expand col(s) · `e`/`E` expand row inline · `/` filter · `y` cell · `yy` row · `v`/`V` visual stats + copy
+  - **AI Output:** `j/k`/`PgUp/PgDn` scroll · `f` full-screen Text Inspector · `y` copy · `p`/`a` apply SQL · `v` EXPLAIN AI SQL · `m` model · `e` effort · `n` new · `t` hide AI
 
 ---
 
@@ -158,15 +154,17 @@ sqldeck --version
 | File | Role |
 |---|---|
 | `package.blood` | Blood package manifest + explicit OS capability grants |
-| `config.blood` | `connections.ini` + `config.ini` parser, `env:` secret indirection, `--init`, `0600` permission check |
+| `config.blood` | `connections.ini` + `config.ini` parser (ClickHouse HTTP/S + MySQL), `env:` secrets, `--init`, `0600` check |
 | `remote.blood` | Zero-credential cross-connection SQL macro expander, secret redactor, RO statement guard, AI remote catalog |
-| `engine.blood` | ClickHouse HTTP/HTTPS client (`JSONCompact`, `query_id` cancel, `EXPLAIN indexes = 1`, Table Card) |
-| `acp.blood` | Vendor-agnostic ACP stdio JSON-RPC client with dynamic `configOptions` model/effort discovery |
-| `highlight.blood` | SQL + `@remote` syntax tokenizer, type classifier, live selection stats, schema & `@remote` autocomplete |
-| `storage.blood` | Autosaved `.sql` tabs, JSONL history, recent `conn/db` MRU, AI prefs, RFC 4180 CSV export |
-| `tunnel.blood` | Optional pluggable tunnel CLI lease + detached idle keeper (no-op unless configured) |
-| `app.blood` / `view.blood` | Pure state machine + declarative `tui.View` layout and modals |
-| `main.blood` | Native entrypoint, 3 parallel workers, cross-platform clipboard + OSC 52 fallback, headless CLI |
+| `engine.blood` | ClickHouse HTTP/HTTPS client (`JSONCompact`, `query_id` cancel, `EXPLAIN indexes = 1`, Table Card) & statement-at-cursor parser |
+| `mysql.blood` | Pure-Blood MySQL Wire Protocol v10 client (`mysql_native_password` + `caching_sha2_password`, schema, `EXPLAIN`, Table Card, server-side `RO`, `KILL QUERY`) |
+| `vim.blood` | Full Vim NORMAL motion, operator, and text-object engine + word-aware soft-wrap & dynamic viewport tracking |
+| `acp.blood` | Vendor-agnostic ACP stdio JSON-RPC client with dynamic `configOptions` model/effort discovery & dialect-aware prompts |
+| `highlight.blood` | SQL + `@remote` syntax tokenizer, ClickHouse/MySQL type classifier, live selection stats, schema & `@remote` autocomplete |
+| `storage.blood` | Autosaved per-connection `.sql` tabs, JSONL history, recent `conn/db` MRU, AI prefs, RFC 4180 CSV export |
+| `tunnel.blood` | Optional pluggable tunnel CLI lease + detached live-PID idle keeper (no-op unless configured) |
+| `app.blood` / `view.blood` | Pure state machine + declarative `tui.View` layout, Text Inspector, unified Conn/DB picker, and modals |
+| `main.blood` | Native entrypoint, 3 parallel workers, cross-platform clipboard read/write + OSC 52 fallback, headless CLI |
 
 ---
 
