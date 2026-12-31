@@ -989,3 +989,129 @@ test "Rulers: count_lines counts display rows; editor and results paint a ruler 
     assert app.contains("┃") // 12 lines in a 6-row editor: the ruler thumb is on screen
     assert state.editor_scroll_y == 6u32 // 12 lines, caret on the last: top = (11 - 6) + 1
 }
+
+/// The glyph painted at cell `col` of a rendered row (every glyph on these rows is one cell wide).
+priv fn cell_at(row_text: str, col: i64) -> str {
+    let n = row_text.len()
+    let i: u64 = 0
+    let cells: i64 = 0
+    while i < n {
+        let b = row_text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            if cells == col {
+                let j = i + 1
+                while j < n && (row_text.byte(j) & 0xC0u8) == 0x80u8 {
+                    j += 1
+                }
+                return row_text[i..j].clone()
+            }
+            cells += 1
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn ruler_fixture() -> (AppState, tui.TestApp<AppMsg>) {
+    let cols: Vec<ColumnMeta> = []
+    let names = ["id", "name", "email", "country", "created_at", "bio", "status", "amount"]
+    for n in names {
+        cols.push(ColumnMeta { name: n.clone(), col_type: "String" })
+    }
+    let rows: Vec<Vec<str>> = []
+    let i: u64 = 1
+    while i <= 30 {
+        rows.push(["${i}", "user${i}", "user${i}@example.com", "SG", "2026-12-11", "short bio ${i}", "active", "${i}.50"])
+        i += 1
+    }
+    let state = mk_state()
+    let res = QueryResult { columns: cols, rows, elapsed_ms: 1, rows_read: 30, summary: "30 rows (1 ms)" }
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(res), err: .None })
+    let sql: str = "SELECT 1 AS a"
+    let k: u64 = 2
+    while k <= 12 {
+        sql.push("\nSELECT ${k} AS a")
+        k += 1
+    }
+    state.editor.set_text(sql)
+    state.focus = .Results
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    (state, app)
+}
+
+test "rulers report their geometry: what the mouse computes matches what was painted" {
+    let (state, app) = ruler_fixture()
+    let (res_v, res_h, ed, card) = ruler_geoms(state)
+    assert res_v.len == 16u16
+    assert res_v.content == 30u32
+    assert res_h.content == 8u32
+    assert res_h.view == 6u32
+    assert ed.len == 6u16
+    assert ed.content == 12u32
+    assert card.len == 0u16
+    // vertical results ruler on column x: thumb at the top (window at row 0), track at the bottom,
+    // and the row above it is the grid's divider, not a ruler
+    assert cell_at(app.row(res_v.y.to_u64()), res_v.x.to_i64()) == "┃"
+    assert cell_at(app.row((res_v.y + res_v.len - 1u16).to_u64()), res_v.x.to_i64()) == "│"
+    assert cell_at(app.row((res_v.y - 1u16).to_u64()), res_v.x.to_i64()) == "─"
+    // horizontal ruler: ━ on its row starting at x; the row above is the last grid row
+    assert cell_at(app.row(res_h.y.to_u64()), res_h.x.to_i64()) == "━"
+    assert cell_at(app.row((res_h.y - 1u16).to_u64()), res_h.x.to_i64()) != "━"
+    // editor ruler: unfocused editor, scroll at 0 → thumb on the first rows
+    assert cell_at(app.row(ed.y.to_u64()), ed.x.to_i64()) == "┃"
+    assert cell_at(app.row((ed.y + ed.len - 1u16).to_u64()), ed.x.to_i64()) == "│"
+}
+
+test "Mouse press: a click focuses the pane it is in, the / row starts a filter, the AI prompt enters insert, a ruler's thumb jumps and drags" {
+    let (state, _) = ruler_fixture()
+    state.focus = .Editor
+    state.editor_insert = false
+    // empty results area → focus Results
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 32), b"")
+    assert state.focus == .Results
+    // editor text → focus Editor and enter INSERT (the input is disabled while unfocused, so the press lands here)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 6), b"")
+    assert state.focus == .Editor
+    assert state.editor_insert
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    assert !state.editor_insert
+    // results `/` row (results pane at y 12, border 12, title 13, filter 14) → filtering
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 60, 14), b"")
+    assert state.res_filtering
+    assert state.focus == .Results
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    assert !state.res_filtering
+    // AI prompt box → focus AiInput in INSERT
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 110, 34), b"")
+    assert state.focus == .AiInput
+    assert state.ai_insert
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    // horizontal ruler: press at the right end → the last 6 columns; drag to the left end → the first
+    let (res_v, res_h, _, _) = ruler_geoms(state)
+    let right_end = res_h.x.to_u32() + res_h.len.to_u32() - 1
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, right_end, res_h.y.to_u32()), b"")
+    assert state.drag == DRAG_RES_COLS
+    assert state.res_col_offset == 2
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, res_h.x.to_u32(), res_h.y.to_u32()), b"")
+    assert state.res_col_offset == 0
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, res_h.x.to_u32(), res_h.y.to_u32()), b"")
+    assert state.drag == DRAG_NONE
+    // vertical ruler: press at the bottom → the last window; drag to the top → the first; the cursor stays inside
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, res_v.x.to_u32(), res_v.y.to_u32() + res_v.len.to_u32() - 1), b"")
+    assert state.drag == DRAG_RES_ROWS
+    assert state.res_row_offset == 14
+    assert state.res_row >= 14
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, res_v.x.to_u32(), res_v.y.to_u32()), b"")
+    assert state.res_row_offset == 0
+    assert state.res_row < 16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, res_v.x.to_u32(), res_v.y.to_u32()), b"")
+    assert state.drag == DRAG_NONE
+    // a modal keeps its focus: with a card open, a press elsewhere does nothing
+    state.focus = .Results
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.res_card == .Row
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 10, 20), b"")
+    assert state.focus == .Results
+    assert state.res_card == .Row
+}
