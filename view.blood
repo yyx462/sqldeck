@@ -494,7 +494,7 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
             if !s.ac_candidates.is_empty() {
                 let idx = if s.ac_selected < s.ac_candidates.len() { s.ac_selected } else { 0 }
                 v.text(
-                    "Tab:${s.ac_candidates[idx]} (${idx + 1}/${s.ac_candidates.len()})",
+                    "${s.ac_candidates[idx]} ${idx + 1}/${s.ac_candidates.len()} · Tab accept · ↑↓ pick · Esc",
                     foreground: th.ok.foreground,
                     bold: true,
                 )
@@ -508,6 +508,16 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
             }
         }
         v.divider()
+        // Completion popup: a plain list under the editor, inside the pane, so the layout
+        // around the pane never moves. It borrows its rows from the editor's own viewport
+        // (the editor keeps at least 3 text rows); the key hints live in the tab strip.
+        let ac_n = s.ac_candidates.len()
+        let ac_list: u16 = if ac_n < 6 { ac_n.to_u16() } else { 6u16 }
+        let ac_rows: u16 = if s.editor_insert && ac_n > 0 {
+            if ed_h > 3u16 + ac_list { ac_list } else if ed_h > 3u16 { ed_h - 3u16 } else { 0u16 }
+        } else {
+            0u16
+        }
         draw_vim_input(
             mut v,
             "sql-input",
@@ -515,16 +525,43 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
             mut s.editor_scroll_x,
             mut s.editor_scroll_y,
             ed_w,
-            ed_h,
+            ed_h - ac_rows,
             s.editor_wrap,
             focused,
             s.editor_insert,
             true,
-            "Press i to edit (Tab autocomplete) · F5 run · Space leader",
+            "Press i to edit (completion pops up as you type) · F5 run · Space leader",
             .Fill,
             .None,
             th.border,
         )
+        if ac_rows > 0u16 {
+            let max_list = ac_rows.to_u64()
+            let top = if s.ac_selected >= max_list { s.ac_selected - max_list + 1 } else { 0 }
+            let bot = if top + max_list < ac_n { top + max_list } else { ac_n }
+            v.col_keyed(
+                "ac-popup",
+                width: .Fill,
+                height: .fixed(ac_rows),
+                background: th.overlay,
+                padding: .x(1),
+                gap: 0,
+            ) { mut v =>
+                let i = top
+                while i < bot {
+                    let sel = i == s.ac_selected
+                    v.text(
+                        s.ac_candidates[i],
+                        width: .Fill,
+                        height: .fixed(1),
+                        foreground: if sel { th.accent.foreground } else { th.text.foreground },
+                        background: if sel { th.selected } else { th.overlay },
+                        bold: sel,
+                    )
+                    i += 1
+                }
+            }
+        }
         v.on_click(.FocusPane { pane: .Editor, insert: true })
     }
 }
@@ -1793,7 +1830,7 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
         v.text("  y Copy focused · f Expand full · h History · w RO/RW · l Wrap · , Settings", foreground: th.text.foreground)
         v.text("Editor & AI Prompt: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)
         v.text("  NORMAL: hjkl w/W/e/E/b/B/ge 0/^/$ gg/G f/F/t/T/; % · d/c/y+obj · p/P u ^R", foreground: th.text.foreground)
-        v.text("  INSERT: Tab autocomplete · F5/^↵ run stmt at cursor · F6 EXPLAIN · ^C cancel", foreground: th.text.foreground)
+        v.text("  INSERT: completion pops up as you type · Tab accept · ↑↓ pick · Esc close · F5/^↵ run stmt · F6 EXPLAIN · ^C cancel", foreground: th.text.foreground)
         v.text("Focused Pane Shortcuts:", foreground: th.accent.foreground, bold: true)
         v.text("  Schema: Enter preview+run · e load only · i Card · / grep · y copy · t hide", foreground: th.text.foreground)
         v.text("  Results: hjkl move · J/K or PgUp/PgDn page · ↵ cell card · e row card · a Array · w col · y/yy copy · v/V stats", foreground: th.text.foreground)

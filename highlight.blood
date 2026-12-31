@@ -382,9 +382,6 @@ pub fn complete_sql_at(
         start -= 1
     }
     let prefix = if start < end { sql[start..end].clone() } else { "" }
-    if prefix.is_empty() {
-        return (start, "", [])
-    }
 
     // Check if preceded by `<table_name>.` for targeted column completion
     let dot_table = ""
@@ -398,14 +395,20 @@ pub fn complete_sql_at(
             dot_table = sql[t_start..t_end].clone()
         }
     }
+    // Nothing to complete: no prefix and no `table.` to enumerate
+    if prefix.is_empty() && dot_table.is_empty() {
+        return (start, "", [])
+    }
 
     let cands: Vec<str> = []
     let seen = Set.new<str>()
 
-    // 1. Columns of the dot-qualified table first (if present, scope strictly to that table)
+    // 1. Columns of the dot-qualified table first (if present, scope strictly to that table);
+    //    an empty prefix right after the dot lists every column of that table
     if !dot_table.is_empty() {
         for c in cols {
-            if c.table == dot_table && contains_ci(c.name, prefix) && c.name != prefix {
+            let named = if prefix.is_empty() { true } else { contains_ci(c.name, prefix) && c.name != prefix }
+            if c.table == dot_table && named {
                 if seen.insert(c.name.clone()) {
                     cands.push(c.name.clone())
                     if cands.len() >= 12 { return (start, prefix, cands) }
@@ -415,6 +418,9 @@ pub fn complete_sql_at(
         if !cands.is_empty() {
             return (start, prefix, cands)
         }
+    }
+    if prefix.is_empty() {
+        return (start, "", [])
     }
 
     // 2. Table names in current database
