@@ -154,6 +154,7 @@ test "Leader r focuses Results pane instead of running" {
     assert state.leader == .Off
     assert state.focus == .Results
     assert state.pending_reqs.len() == 0
+    assert state.toast_msg == "Results focused"
 }
 
 test "Vim NORMAL/INSERT, Tab autocomplete, multi-tab gt/gT, and Ctrl+C cancel" {

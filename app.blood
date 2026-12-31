@@ -2670,6 +2670,7 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
         .Root => {
             s.leader = .Off
             if code == 114u32 { // r -> Focus Results pane
+                set_toast(mut s, "Results focused", false)
                 update(mut s, .FocusPane { pane: .Results, insert: false })
             } else if code == 120u32 { // x -> EXPLAIN SQL statement at cursor
                 update(mut s, .ExplainEditorSql)
