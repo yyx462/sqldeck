@@ -123,12 +123,22 @@ pub fn ruler_none() -> RulerGeom {
     RulerGeom { x: 0, y: 0, len: 0, content: 0, view: 0 }
 }
 
+/// Every ruler on screen; `len == 0` where none is shown.
+pub struct Rulers {
+    pub res_v: RulerGeom,
+    pub res_h: RulerGeom,
+    pub ed: RulerGeom,
+    pub card: RulerGeom,
+    pub schema: RulerGeom,
+    pub ai: RulerGeom,
+}
+
 /// Where every ruler currently is — `(results rows, results columns, editor, card)` — from
 /// the same layout `draw_body` lays out: header row 0, status bar last, schema on the left,
 /// AI on the right, the center column split into editor (`editor_height` rows) over results,
 /// each pane = border + `x(1)` padding. Mirrors what `draw_ruler_v` / `draw_ruler_h` paint;
 /// the test "rulers report their geometry" cross-checks the two on a rendered frame.
-pub fn ruler_geoms(s: AppState) -> (RulerGeom, RulerGeom, RulerGeom, RulerGeom) {
+pub fn ruler_geoms(s: AppState) -> Rulers {
     let w = s.term_w
     let h = s.term_h
     let left: u32 = if s.show_schema { s.schema_width.to_u32() } else { 0 }
@@ -202,7 +212,22 @@ pub fn ruler_geoms(s: AppState) -> (RulerGeom, RulerGeom, RulerGeom, RulerGeom) 
     } else {
         ruler_none()
     }
-    (res_v, res_h, ed, card)
+    // schema list: its own bar now, viewport height recorded at draw; the list starts under
+    // border + title + filter + divider
+    let schema = if s.show_schema && s.schema_list_h > 0 && s.schema_content_h > s.schema_list_h {
+        let sx: u32 = if zoomed { w.to_u32() - 3 } else { s.schema_width.to_u32() - 3 }
+        RulerGeom { x: sx.to_u16(), y: 5, len: s.schema_list_h.to_u16(), content: s.schema_content_h, view: s.schema_list_h }
+    } else {
+        ruler_none()
+    }
+    // AI output: viewport height and top row recorded at draw (the status line wraps)
+    let ai = if s.show_ai && s.ai_out_h > 0 && s.ai_content_h > s.ai_out_h {
+        let ax: u32 = w.to_u32() - 3
+        RulerGeom { x: ax.to_u16(), y: s.ai_out_y.to_u16(), len: s.ai_out_h.to_u16(), content: s.ai_content_h, view: s.ai_out_h }
+    } else {
+        ruler_none()
+    }
+    Rulers { res_v, res_h, ed, card, schema, ai }
 }
 
 priv fn sql_tok_style(th: tui.Theme, kind: SqlTokKind) -> tui.Style {
@@ -561,6 +586,17 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
             v.text(empty_msg, foreground: th.faint.foreground, dim: true)
         } else {
             let n = vis_tables.len()
+            // Full untruncated name + quick Copy/Card for the selected table (never clipped!).
+            let sel_idx = if s.selected_table < n { s.selected_table } else { 0 }
+            let sel_tbl = vis_tables[sel_idx]
+            // the list owns its height (pane minus chrome minus the wrapped name) so its bar
+            // and the mouse know the viewport; the scroll stops at the last table
+            let pane_w: u64 = if full_width { v.width().to_u64() } else { s.schema_width.to_u64() }
+            let name_h = wrap_lines("${sel_tbl.name} (${sel_tbl.total_rows}r)", pane_w.saturating_sub(4)).len()
+            let list_h: u64 = if v.height().to_u64() > 9 + name_h { v.height().to_u64() - 9 - name_h } else { 1 }
+            s.schema_list_h = list_h.to_u32()
+            s.schema_content_h = n.to_u32()
+            s.schema_scroll = clamp_scroll(s.schema_scroll, 0, n.to_u32(), list_h.to_u32())
             let win_size: u64 = 120
             let start = if s.selected_table >= win_size / 2 && n > win_size {
                 let s0 = s.selected_table - (win_size / 2)
@@ -569,29 +605,30 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
                 0
             }
             let end = if start + win_size < n { start + win_size } else { n }
-            v.scroll("schema-scroll", width: .Fill, height: .Fill, offset_y: s.schema_scroll) { mut v =>
-                let i = start
-                while i < end {
-                    let t = vis_tables[i]
-                    let sel = i == s.selected_table
-                    let fg = if sel { th.accent.foreground } else { th.text.foreground }
-                    let bg = if sel { th.selected } else { th.base }
-                    v.row_keyed(
-                        "tbl-${i}",
-                        width: .Fill,
-                        height: .fixed(1),
-                        background: bg,
-                        hover_background: th.selected,
-                    ) { mut v =>
-                        v.text("${t.name} (${t.total_rows})", width: .Fill, foreground: fg, bold: sel)
+            v.row(width: .Fill, height: .fixed(list_h.to_u16()), gap: 0) { mut v =>
+                v.scroll("schema-scroll", width: .Fill, height: .Fill, offset_y: s.schema_scroll, scrollbar: false) { mut v =>
+                    let i = start
+                    while i < end {
+                        let t = vis_tables[i]
+                        let sel = i == s.selected_table
+                        let fg = if sel { th.accent.foreground } else { th.text.foreground }
+                        let bg = if sel { th.selected } else { th.base }
+                        v.row_keyed(
+                            "tbl-${i}",
+                            width: .Fill,
+                            height: .fixed(1),
+                            background: bg,
+                            hover_background: th.selected,
+                        ) { mut v =>
+                            v.text("${t.name} (${t.total_rows})", width: .Fill, foreground: fg, bold: sel)
+                        }
+                        // a click selects and focuses; Enter (or `e`) still runs the preview
+                        v.on_click(.PickTableRow { idx: i })
+                        i += 1
                     }
-                    v.on_click(.SelectTableByName { database: t.database.clone(), name: t.name.clone() })
-                    i += 1
                 }
+                draw_ruler_v(mut v, "schema-ruler", list_h, list_h, n, s.schema_scroll.to_u64())
             }
-            // Full untruncated name + quick Copy/Card for the selected table (never clipped!).
-            let sel_idx = if s.selected_table < n { s.selected_table } else { 0 }
-            let sel_tbl = vis_tables[sel_idx]
             v.divider()
             v.text(
                 "${sel_tbl.name} (${sel_tbl.total_rows}r)",
@@ -761,7 +798,6 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
                 }
             }
         }
-        v.on_click(.FocusPane { pane: .Editor, insert: true })
     }
 }
 
@@ -975,6 +1011,7 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                             c += 1
                         }
                     }
+                    v.on_click(.SelectResultRow { row: r })
                     r += 1
                 }
                     }
@@ -1010,6 +1047,25 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
+/// Display rows of the AI output block at `wrap_w` — the same sections `draw_ai` paints
+/// (error, thought, answer or the placeholder, each with its label and divider), so the
+/// scroll can be clamped and its ruler placed without measuring the engine layout.
+pub fn ai_output_lines(s: AppState, wrap_w: u64) -> u64 {
+    let n: u64 = 0
+    if !s.ai_error.is_empty() {
+        n += 1 + wrap_lines(s.ai_error, wrap_w).len() + 1 + 1
+    }
+    if !s.ai_thought.is_empty() {
+        n += 1 + wrap_lines(s.ai_thought, wrap_w).len() + 1
+    }
+    if !s.ai_answer.is_empty() {
+        n += wrap_lines(s.ai_answer, wrap_w).len()
+    } else if !s.ai_running && s.ai_error.is_empty() {
+        n += wrap_lines("Ask about tables, SQL, or selection (Space a s).\nContext = editor + referenced DDL + remotes + error.\nCtrl+Enter sends via ACP · Space a m model · Space a e effort · f full view.", wrap_w).len()
+    }
+    n
+}
+
 priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
     let th = v.theme()
     let out_focused = s.focus == .AiOutput
@@ -1039,7 +1095,20 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
         let st_fg = if !s.ai_error.is_empty() { th.danger.foreground } else { th.quiet.foreground }
         v.text(s.ai_status, width: .Fill, foreground: st_fg, dim: s.ai_error.is_empty(), wrap: true)
         v.divider()
-        v.scroll("ai-scroll", width: .Fill, height: .Fill, offset_y: s.ai_scroll) { mut v =>
+        // the output owns its height (pane minus chrome minus the wrapped status line) so its
+        // bar and the mouse know the viewport; the scroll stops at the last line
+        let ai_pane_w0: u64 = if full_width { v.width().to_u64() } else { s.ai_width.to_u64() }
+        let ai_inner_w = ai_pane_w0.saturating_sub(4)
+        let status_rows = wrap_lines(s.ai_status, ai_inner_w).len()
+        let out_y = 4 + status_rows
+        let out_h: u64 = if v.height().to_u64() > 9 + status_rows { v.height().to_u64() - 13 - status_rows } else { 1 }
+        let out_lines = ai_output_lines(s, ai_inner_w.saturating_sub(1))
+        s.ai_out_y = out_y.to_u32()
+        s.ai_out_h = out_h.to_u32()
+        s.ai_content_h = out_lines.to_u32()
+        s.ai_scroll = clamp_scroll(s.ai_scroll, 0, out_lines.to_u32(), out_h.to_u32())
+        v.row(width: .Fill, height: .fixed(out_h.to_u16()), gap: 0) { mut v =>
+        v.scroll("ai-scroll", width: .Fill, height: .Fill, offset_y: s.ai_scroll, scrollbar: false) { mut v =>
             if !s.ai_error.is_empty() {
                 v.text("AI Error:", foreground: th.danger.foreground, bold: true)
                 v.text(s.ai_error, width: .Fill, foreground: th.danger.foreground, wrap: true)
@@ -1067,6 +1136,8 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             }
         }
         v.on_click(.FocusPane { pane: .AiOutput, insert: false })
+        draw_ruler_v(mut v, "ai-ruler", out_h, out_h, out_lines, s.ai_scroll.to_u64())
+        }
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             let mode_tag = if s.ai_insert { "INS" } else { "NOR" }
@@ -1484,8 +1555,13 @@ priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
         v.divider()
-        v.text("Type multi-word filter · Tab cycle conn · Enter jump · Esc close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("Type multi-word filter · Tab cycle conn · Enter jump · Esc close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "target-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
 
 priv fn draw_recent_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
@@ -1613,7 +1689,7 @@ priv fn draw_db_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
-priv fn draw_text_inspector_overlay(s: AppState, mut v: tui.View<AppMsg>) {
+priv fn draw_text_inspector_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     if !s.show_text_inspector {
         return
     }
@@ -1621,6 +1697,12 @@ priv fn draw_text_inspector_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     let mw = modal_dim(v.width(), 120u16, 6u16)
     let mh = modal_dim(v.height(), 34u16, 4u16)
     let title = "${s.inspector_title} · ${s.inspector_text.len()} chars"
+    // same chrome as the card: border 2 + title 1 + title divider 1 + body divider 1 + footer 1
+    let body_h: u32 = if mh > 6u16 { (mh - 6u16).to_u32() } else { 1 }
+    let wrap_w: u64 = if mw > 6u16 { (mw - 6u16).to_u64() } else { 20 }
+    s.inspector_view_h = body_h
+    s.inspector_content_h = wrap_lines(s.inspector_text, wrap_w).len().to_u32()
+    s.inspector_scroll = clamp_scroll(s.inspector_scroll, 0, s.inspector_content_h, body_h)
     tui.kit.modal(mut v, "text-inspector-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
         v.scroll("text-inspector-scroll", width: .Fill, height: .Fill, offset_y: s.inspector_scroll) { mut v =>
             v.text(s.inspector_text, width: .Fill, foreground: th.text.foreground, wrap: true)
@@ -2255,7 +2337,7 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
         draw_remotes_picker_overlay(mut s, mut v)
         draw_recent_picker_overlay(mut s, mut v)
         draw_db_picker_overlay(mut s, mut v)
-        draw_text_inspector_overlay(s, mut v)
+        draw_text_inspector_overlay(mut s, mut v)
         draw_res_card_overlay(mut s, mut v)
         draw_array_drill_overlay(s, mut v)
         draw_table_card_overlay(s, mut v)

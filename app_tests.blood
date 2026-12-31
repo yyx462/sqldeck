@@ -936,14 +936,37 @@ test "Mouse wheel scrolls the pane under the pointer and never moves focus; an o
     assert state.res_col == 0
     let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_RIGHT, 60, 20), b"")
     assert state.res_col == 1
-    // AI output pane: x 92..136
+    // AI output pane: x 92..136 — a 40-line answer overflows it, so the wheel moves and stops at the end
+    let ans: str = "Here is the plan."
+    let k: u64 = 1
+    while k <= 40 {
+        ans.push("\nStep ${k}: do the thing, then verify it.")
+        k += 1
+    }
+    state.ai_answer = ans
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.ai_content_h > state.ai_out_h
     let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 110, 20), b"")
     assert state.ai_scroll == 2
     let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 110, 20), b"")
     assert state.ai_scroll == 0
-    // schema pane: x 0..33
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 110, 20), b"")
+    assert state.ai_scroll == 0
+    // schema pane: x 0..33 — 40 tables overflow the list; the scroll stops at the last table
+    let tbls: Vec<TableInfo> = []
+    let i: u64 = 1
+    while i <= 40 {
+        tbls.push(TableInfo { database: "default", name: "table_${i}", engine: "MergeTree", total_rows: i })
+        i += 1
+    }
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols: [], err: .None })
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.schema_content_h == 40
+    assert state.schema_list_h > 0
     let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 10, 20), b"")
     assert state.schema_scroll == 1
+    let _ = update(mut state, .ScrollSchema { delta: 1000 })
+    assert state.schema_scroll == 40 - state.schema_list_h
     // chrome (header) falls back to the focused pane
     state.focus = .Results
     let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 60, 0), b"")
@@ -1042,7 +1065,11 @@ priv fn ruler_fixture() -> (AppState, tui.TestApp<AppMsg>) {
 
 test "rulers report their geometry: what the mouse computes matches what was painted" {
     let (state, app) = ruler_fixture()
-    let (res_v, res_h, ed, card) = ruler_geoms(state)
+    let g = ruler_geoms(state)
+    let res_v = g.res_v
+    let res_h = g.res_h
+    let ed = g.ed
+    let card = g.card
     assert res_v.len == 16u16
     assert res_v.content == 30u32
     assert res_h.content == 8u32
@@ -1070,9 +1097,12 @@ test "Mouse press: a click focuses the pane it is in, the / row starts a filter,
     // empty results area → focus Results
     let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 32), b"")
     assert state.focus == .Results
-    // editor text → focus Editor and enter INSERT (the input is disabled while unfocused, so the press lands here)
+    // editor text → focus Editor and KEEP its mode (the input is disabled while unfocused, so the press lands here)
     let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 6), b"")
     assert state.focus == .Editor
+    assert !state.editor_insert
+    state.editor_insert = true
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 6), b"")
     assert state.editor_insert
     let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
     assert !state.editor_insert
@@ -1088,7 +1118,9 @@ test "Mouse press: a click focuses the pane it is in, the / row starts a filter,
     assert state.ai_insert
     let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
     // horizontal ruler: press at the right end → the last 6 columns; drag to the left end → the first
-    let (res_v, res_h, _, _) = ruler_geoms(state)
+    let g = ruler_geoms(state)
+    let res_v = g.res_v
+    let res_h = g.res_h
     let right_end = res_h.x.to_u32() + res_h.len.to_u32() - 1
     let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, right_end, res_h.y.to_u32()), b"")
     assert state.drag == DRAG_RES_COLS
@@ -1114,4 +1146,85 @@ test "Mouse press: a click focuses the pane it is in, the / row starts a filter,
     let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 10, 20), b"")
     assert state.focus == .Results
     assert state.res_card == .Row
+}
+
+test "Mouse focus fixes: table rows select instead of running, pills focus their pane, row gaps take the row, schema and AI bars drag and clamp, the inspector stops at its end" {
+    let (state, app) = ruler_fixture()
+    let tbls: Vec<TableInfo> = []
+    let i: u64 = 1
+    while i <= 40 {
+        tbls.push(TableInfo { database: "default", name: "table_${i}", engine: "MergeTree", total_rows: i })
+        i += 1
+    }
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols: [], err: .None })
+    let ans: str = "Here is the plan."
+    let k: u64 = 1
+    while k <= 40 {
+        ans.push("\nStep ${k}: do the thing, then verify it.")
+        k += 1
+    }
+    state.ai_answer = ans
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    let g = ruler_geoms(state)
+    assert g.schema.len > 0u16
+    assert g.ai.len > 0u16
+    // both bars are painted exactly where the mouse computes them (thumb at the top → track at the bottom)
+    assert cell_at(app.row(g.schema.y.to_u64()), g.schema.x.to_i64()) == "┃"
+    assert cell_at(app.row((g.schema.y + g.schema.len - 1u16).to_u64()), g.schema.x.to_i64()) == "│"
+    assert cell_at(app.row(g.ai.y.to_u64()), g.ai.x.to_i64()) == "┃"
+    assert cell_at(app.row((g.ai.y + g.ai.len - 1u16).to_u64()), g.ai.x.to_i64()) == "│"
+    // schema bar: press at the bottom → the last tables fit the viewport; drag to the top → the first
+    let sx = g.schema.x.to_u32()
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, sx, g.schema.y.to_u32() + g.schema.len.to_u32() - 1), b"")
+    assert state.drag == DRAG_SCHEMA
+    assert state.schema_scroll == 40 - state.schema_list_h
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, sx, g.schema.y.to_u32()), b"")
+    assert state.schema_scroll == 0
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, sx, g.schema.y.to_u32()), b"")
+    assert state.drag == DRAG_NONE
+    // AI bar: press at the bottom → the last line is the last visible one
+    let ax = g.ai.x.to_u32()
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, ax, g.ai.y.to_u32() + g.ai.len.to_u32() - 1), b"")
+    assert state.drag == DRAG_AI
+    assert state.ai_scroll == state.ai_content_h - state.ai_out_h
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, ax, g.ai.y.to_u32()), b"")
+    // a table row click selects and focuses; nothing runs
+    state.focus = .Editor
+    state.pending_reqs.clear()
+    let _ = update(mut state, .PickTableRow { idx: 7 })
+    assert state.focus == .Schema
+    assert state.selected_table == 7
+    assert state.pending_reqs.len() == 0
+    // pills focus their own pane
+    let _ = update(mut state, .ToggleEditorWrap)
+    assert state.focus == .Editor
+    let _ = update(mut state, .CopyRow)
+    assert state.focus == .Results
+    let _ = update(mut state, .OpenTableCard)
+    assert state.focus == .Schema
+    let _ = update(mut state, .CloseOverlay)
+    // a click between two result cells takes the row and keeps the column
+    let _ = update(mut state, .SelectResultRow { row: 5 })
+    assert state.res_row == 5
+    assert state.focus == .Results
+    // the inspector stops at its last line instead of scrolling into blank
+    let txt: str = "line 1"
+    let k: u64 = 2
+    while k <= 60 {
+        txt.push("\nline ${k}")
+        k += 1
+    }
+    state.inspector_title = "Test"
+    state.inspector_text = txt
+    state.inspector_scroll = 0
+    state.show_text_inspector = true
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.inspector_content_h == 60
+    assert state.inspector_view_h > 0
+    let n: u64 = 0
+    while n < 10 {
+        let _ = handle_event(mut state, key(terminal.KEY_PAGE_DOWN, 0u8), b"")
+        n += 1
+    }
+    assert state.inspector_scroll == 60 - state.inspector_view_h
 }

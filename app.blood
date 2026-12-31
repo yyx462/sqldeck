@@ -168,6 +168,8 @@ pub enum AppMsg {
     ScrollAi { delta: i32 },
     ScrollSchema { delta: i32 },
     SelectResultCell { row: u64, col: u64 },
+    SelectResultRow { row: u64 },
+    PickTableRow { idx: u64 },
     LoadHistoryItem { idx: u64 },
     QuitApp,
     BootTick,
@@ -254,6 +256,13 @@ pub struct AppState {
     pub editor_scroll_y: u32,
     pub editor_free_scroll: bool,
     pub drag: u8,
+    pub schema_list_h: u32,
+    pub schema_content_h: u32,
+    pub ai_out_h: u32,
+    pub ai_out_y: u32,
+    pub ai_content_h: u32,
+    pub inspector_content_h: u32,
+    pub inspector_view_h: u32,
     pub term_w: u16,
     pub term_h: u16,
     pub vim: VimState,
@@ -591,6 +600,13 @@ pub fn AppState.new_with_storage(
         editor_scroll_y: 0u32,
         editor_free_scroll: false,
         drag: DRAG_NONE,
+        schema_list_h: 0,
+        schema_content_h: 0,
+        ai_out_h: 0,
+        ai_out_y: 0,
+        ai_content_h: 0,
+        inspector_content_h: 0,
+        inspector_view_h: 0,
         term_w: 0u16,
         term_h: 0u16,
         vim: VimState.new(),
@@ -1198,7 +1214,19 @@ pub fn AppState.pane_at(s: AppState, col: u32, row: u32) -> Pane {
     }
 }
 
-/// `cur + delta` floored at zero (scroll offsets are unsigned).
+/// `cur + delta` inside `[0, content - view]`; a pane whose content fits never moves.
+pub fn clamp_scroll(cur: u32, delta: i32, content_h: u32, view_h: u32) -> u32 {
+    let max_off = if content_h > view_h { (content_h - view_h).to_i64() } else { 0i64 }
+    let n = cur.to_i64() + delta.to_i64()
+    if n < 0 {
+        0u32
+    } else if n > max_off {
+        max_off.to_u32()
+    } else {
+        n.to_u32()
+    }
+}
+
 pub fn scroll_add(cur: u32, delta: i32) -> u32 {
     let n = cur.to_i64() + delta.to_i64()
     if n < 0 { 0u32 } else { n.to_u32() }
@@ -1209,6 +1237,8 @@ pub const DRAG_RES_ROWS: u8 = 1
 pub const DRAG_RES_COLS: u8 = 2
 pub const DRAG_ED: u8 = 3
 pub const DRAG_CARD: u8 = 4
+pub const DRAG_SCHEMA: u8 = 5
+pub const DRAG_AI: u8 = 6
 
 /// Is any modal open? Modals keep their focus: a press that fires no message inside one
 /// is left alone (except the card's own ruler, which is draggable).
@@ -1305,7 +1335,7 @@ priv fn handle_mouse(mut s: AppState, kind: u8, button: u8, col: u32, row: u32) 
         return .Redraw
     }
     if s.show_text_inspector {
-        s.inspector_scroll = scroll_add(s.inspector_scroll, vert * 6)
+        s.inspector_scroll = clamp_scroll(s.inspector_scroll, vert * 6, s.inspector_content_h, s.inspector_view_h)
         return .Redraw
     }
     if s.show_table_card {
@@ -1343,29 +1373,37 @@ priv fn handle_mouse(mut s: AppState, kind: u8, button: u8, col: u32, row: u32) 
 }
 
 priv fn mouse_press(mut s: AppState, col: u32, row: u32) -> tui.Action {
-    let (res_v, res_h, ed, card) = ruler_geoms(s)
+    let g = ruler_geoms(s)
     // the card's ruler is grabbed first: the card is modal, but its thumb is meant to be dragged
-    if s.res_card != .Off && hit_ruler(card, col, row, true) {
+    if s.res_card != .Off && hit_ruler(g.card, col, row, true) {
         s.drag = DRAG_CARD
         return drag_to(mut s, col, row)
     }
     if any_modal_open(s) || s.res_card != .Off {
         return .None
     }
-    if hit_ruler(res_v, col, row, true) {
+    if hit_ruler(g.res_v, col, row, true) {
         s.drag = DRAG_RES_ROWS
         return drag_to(mut s, col, row)
     }
-    if hit_ruler(res_h, col, row, false) {
+    if hit_ruler(g.res_h, col, row, false) {
         s.drag = DRAG_RES_COLS
         return drag_to(mut s, col, row)
     }
-    if hit_ruler(ed, col, row, true) {
+    if hit_ruler(g.ed, col, row, true) {
         s.drag = DRAG_ED
         return drag_to(mut s, col, row)
     }
+    if hit_ruler(g.schema, col, row, true) {
+        s.drag = DRAG_SCHEMA
+        return drag_to(mut s, col, row)
+    }
+    if hit_ruler(g.ai, col, row, true) {
+        s.drag = DRAG_AI
+        return drag_to(mut s, col, row)
+    }
     let pane = s.pane_at(col, row)
-    // the AI prompt box (and its header) sits in the last 8 rows of the AI pane
+    // the AI prompt box (and its header) sits in the last 8 rows of the AI pane: click to type
     if (pane == .AiOutput || pane == .AiInput) && row + 8 >= s.term_h.to_u32() {
         return update(mut s, .FocusPane { pane: .AiInput, insert: true })
     }
@@ -1376,17 +1414,18 @@ priv fn mouse_press(mut s: AppState, col: u32, row: u32) -> tui.Action {
     if pane == .Schema && row == 3 {
         return update(mut s, .StartSchemaFilter)
     }
-    update(mut s, .FocusPane { pane, insert: pane == .Editor || pane == .AiInput })
+    // focus only — the editor keeps its mode, like the header tags
+    update(mut s, .GotoPane { pane })
 }
 
 /// Move the grabbed ruler's thumb to the pointer and scroll what it measures.
 priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
-    let (res_v, res_h, ed, card) = ruler_geoms(s)
-    if s.drag == DRAG_RES_ROWS && res_v.len > 0 {
-        let off = thumb_offset(res_v, row.to_i64() - res_v.y.to_i64())
+    let g = ruler_geoms(s)
+    if s.drag == DRAG_RES_ROWS && g.res_v.len > 0 {
+        let off = thumb_offset(g.res_v, row.to_i64() - g.res_v.y.to_i64())
         s.res_row_offset = off.to_u64()
         let lo = off.to_u64()
-        let hi = lo + res_v.view.to_u64()
+        let hi = lo + g.res_v.view.to_u64()
         if s.res_row < lo {
             s.res_row = lo
         } else if s.res_row >= hi {
@@ -1394,11 +1433,11 @@ priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
         }
         return .Redraw
     }
-    if s.drag == DRAG_RES_COLS && res_h.len > 0 {
-        let off = thumb_offset(res_h, col.to_i64() - res_h.x.to_i64())
+    if s.drag == DRAG_RES_COLS && g.res_h.len > 0 {
+        let off = thumb_offset(g.res_h, col.to_i64() - g.res_h.x.to_i64())
         s.res_col_offset = off.to_u64()
         let lo = off.to_u64()
-        let hi = lo + res_h.view.to_u64()
+        let hi = lo + g.res_h.view.to_u64()
         if s.res_col < lo {
             s.res_col = lo
         } else if s.res_col >= hi {
@@ -1406,14 +1445,22 @@ priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
         }
         return .Redraw
     }
-    if s.drag == DRAG_ED && ed.len > 0 {
-        s.editor_scroll_y = thumb_offset(ed, row.to_i64() - ed.y.to_i64())
+    if s.drag == DRAG_ED && g.ed.len > 0 {
+        s.editor_scroll_y = thumb_offset(g.ed, row.to_i64() - g.ed.y.to_i64())
         s.editor_free_scroll = true
         return .Redraw
     }
-    if s.drag == DRAG_CARD && card.len > 0 {
-        s.card_scroll = thumb_offset(card, row.to_i64() - card.y.to_i64())
+    if s.drag == DRAG_CARD && g.card.len > 0 {
+        s.card_scroll = thumb_offset(g.card, row.to_i64() - g.card.y.to_i64())
         s.card_scroll = s.card_scroll_by(0)
+        return .Redraw
+    }
+    if s.drag == DRAG_SCHEMA && g.schema.len > 0 {
+        s.schema_scroll = thumb_offset(g.schema, row.to_i64() - g.schema.y.to_i64())
+        return .Redraw
+    }
+    if s.drag == DRAG_AI && g.ai.len > 0 {
+        s.ai_scroll = thumb_offset(g.ai, row.to_i64() - g.ai.y.to_i64())
         return .Redraw
     }
     .None
@@ -1835,7 +1882,23 @@ priv fn switch_to_conn_and_db(mut s: AppState, idx: u64, explicit_db: str) {
     queue_load_schema(mut s)
 }
 
+/// The pane a message "belongs to": a click on one of its pills focuses that pane first,
+/// the same as a click anywhere else in it. Keyboard callers of the same messages are
+/// already in that pane, so nothing changes for them.
+pub fn pane_of_msg(msg: AppMsg) -> Option<Pane> {
+    match msg {
+        .RunQuery | .ExplainEditorSql | .CopySql | .InspectEditor | .ClearEditor | .ToggleEditorWrap | .NewTab | .CloseTab | .SelectTab { idx: _ } => .Some(.Editor),
+        .PasteClipboard { target } => .Some(target),
+        .OpenCellPreview | .OpenRowCard | .CopyCell | .CopyCellPretty | .CopyRow | .CopyTsv | .ExportCsvAction | .OpenArrayDrill => .Some(.Results),
+        .OpenTableCard | .CopyTableName | .CopyTableCardDdl | .ToggleTableCardDdl => .Some(.Schema),
+        _ => .None,
+    }
+}
+
 pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
+    if pane_of_msg(msg) is .Some(p) {
+        s.focus = p
+    }
     match msg {
         .SelectConn { idx } => {
             switch_to_conn_and_db(mut s, idx, "")
@@ -2043,7 +2106,14 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 s.show_ai = true
             }
             s.zoom_pane = .None
-            update(mut s, .FocusPane { pane, insert: false })
+            // focus only: the editor keeps its NORMAL / INSERT mode (a click or a tag never flips it)
+            s.focus = pane
+            s.leader = .Off
+            s.schema_filtering = false
+            s.res_filtering = false
+            s.ac_candidates.clear()
+            clear_vim_pending(mut s)
+            .Redraw
         },
         .NewTab => {
             sync_active_tab(mut s)
@@ -2601,13 +2671,27 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             .Redraw
         },
         .ScrollAi { delta } => {
-            let cur = s.ai_scroll.to_i64() + delta.to_i64()
-            s.ai_scroll = if cur < 0 { 0u32 } else { cur.to_u32() }
+            s.ai_scroll = clamp_scroll(s.ai_scroll, delta, s.ai_content_h, s.ai_out_h)
             .Redraw
         },
         .ScrollSchema { delta } => {
-            let cur = s.schema_scroll.to_i64() + delta.to_i64()
-            s.schema_scroll = if cur < 0 { 0u32 } else { cur.to_u32() }
+            s.schema_scroll = clamp_scroll(s.schema_scroll, delta, s.schema_content_h, s.schema_list_h)
+            .Redraw
+        },
+        .SelectResultRow { row } => {
+            // a click between two cells: take the row, keep the column
+            s.focus = .Results
+            s.res_filtering = false
+            s.res_pending_y = false
+            s.res_row = row
+            clamp_result_cursor(mut s)
+            .Redraw
+        },
+        .PickTableRow { idx } => {
+            // a click on a table selects it and focuses Schema; Enter (or the preview SQL) still runs it
+            s.focus = .Schema
+            s.schema_filtering = false
+            s.selected_table = idx
             .Redraw
         },
         .SelectResultCell { row, col } => {
@@ -3164,19 +3248,19 @@ priv fn handle_text_inspector_key(mut s: AppState, code: u32, mods: u8) -> tui.A
         return .Redraw
     }
     if code == terminal.KEY_DOWN || (!has_ctrl && (code == 106u32 || code == 74u32)) { // j / J scroll
-        s.inspector_scroll += 2u32
+        s.inspector_scroll = clamp_scroll(s.inspector_scroll, 2, s.inspector_content_h, s.inspector_view_h)
         return .Redraw
     }
     if code == terminal.KEY_UP || (!has_ctrl && (code == 107u32 || code == 75u32)) { // k / K
-        s.inspector_scroll = if s.inspector_scroll >= 2u32 { s.inspector_scroll - 2u32 } else { 0u32 }
+        s.inspector_scroll = clamp_scroll(s.inspector_scroll, -2, s.inspector_content_h, s.inspector_view_h)
         return .Redraw
     }
     if code == terminal.KEY_PAGE_DOWN || (has_ctrl && code == 100u32) {
-        s.inspector_scroll += 12u32
+        s.inspector_scroll = clamp_scroll(s.inspector_scroll, 12, s.inspector_content_h, s.inspector_view_h)
         return .Redraw
     }
     if code == terminal.KEY_PAGE_UP || (has_ctrl && code == 117u32) {
-        s.inspector_scroll = if s.inspector_scroll >= 12u32 { s.inspector_scroll - 12u32 } else { 0u32 }
+        s.inspector_scroll = clamp_scroll(s.inspector_scroll, -12, s.inspector_content_h, s.inspector_view_h)
         return .Redraw
     }
     if !has_ctrl && code == 103u32 {
