@@ -1315,8 +1315,13 @@ priv fn draw_ai_model_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
         v.divider()
-        v.text("Type to filter · Enter select · ^R refresh ACP catalog · Esc close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("Type to filter · Enter select · ^R refresh ACP catalog · Esc close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "model-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
 
 priv fn draw_ai_effort_picker_overlay(s: AppState, mut v: tui.View<AppMsg>) {
@@ -1356,8 +1361,13 @@ priv fn draw_ai_effort_picker_overlay(s: AppState, mut v: tui.View<AppMsg>) {
             v.on_click(.SelectAiEffort { effort: opt.value.clone() })
         }
         v.divider()
-        v.text("j/k nav · Enter select · Esc close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k nav · Enter select · Esc close", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "effort-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
 
 priv fn draw_remotes_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
@@ -1438,8 +1448,13 @@ priv fn draw_remotes_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
             foreground: th.quiet.foreground,
             dim: true,
         )
+        v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
+            pill(mut v, "remotes-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
+
 
 priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     if !s.show_target_picker {
@@ -1624,8 +1639,13 @@ priv fn draw_recent_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 i += 1
             }
         }
+        v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
+            pill(mut v, "recent-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
+
 
 priv fn draw_db_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     if !s.show_db_picker {
@@ -1686,8 +1706,13 @@ priv fn draw_db_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 i += 1
             }
         }
+        v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
+            pill(mut v, "db-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
+
 
 priv fn draw_text_inspector_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     if !s.show_text_inspector {
@@ -1860,16 +1885,25 @@ priv fn draw_array_drill_overlay(s: AppState, mut v: tui.View<AppMsg>) {
                     width: .Fill,
                     height: .fixed(1),
                     background: if sel { th.selected } else { th.overlay },
+                    hover_background: th.selected,
                 ) { mut v =>
                     v.text("[${i}] ", foreground: th.accent.foreground, bold: sel)
                     v.text(s.array_items[i], width: .Fill, foreground: th.text.foreground, bold: sel)
                 }
+                v.on_click(.ArrayDrillPick { idx: i })
                 i += 1
             }
         }
         v.divider()
-        v.text("j/k nav · y copy item · J generate ARRAY JOIN query · Esc close", foreground: th.quiet.foreground, dim: true)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("j/k nav · y copy · J ARRAY JOIN", foreground: th.quiet.foreground, dim: true)
+            v.spacer(.Fill, .fixed(1))
+            pill(mut v, "arr-copy", "Copy[y]", .ArrayDrillCopy, th.ok.foreground, th.raised, false)
+            pill(mut v, "arr-gen", "ARRAY JOIN[J]", .ArrayDrillGenerate, th.accent.foreground, th.raised, true)
+            pill(mut v, "arr-close", "Close", .CloseOverlay, th.quiet.foreground, th.raised, false)
+        }
     }
+    v.on_backdrop_click(.CloseOverlay)
 }
 
 priv fn draw_table_card_overlay(s: AppState, mut v: tui.View<AppMsg>) {

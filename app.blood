@@ -138,6 +138,9 @@ pub enum AppMsg {
     ExplainAiSql,
     ApplyAiSql,
     OpenArrayDrill,
+    ArrayDrillPick { idx: u64 },
+    ArrayDrillCopy,
+    ArrayDrillGenerate,
     OpenCellPreview,
     OpenRowCard,
     CopyCell,
@@ -2411,6 +2414,29 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             }
             .Redraw
         },
+        .ArrayDrillPick { idx } => {
+            if idx < s.array_items.len() {
+                s.array_selected = idx
+            }
+            .Redraw
+        },
+        .ArrayDrillCopy => {
+            if s.array_selected < s.array_items.len() {
+                s.pending_reqs.push(.CopyText { text: s.array_items[s.array_selected].clone(), label: "array item [${s.array_selected}]" })
+            }
+            .Redraw
+        },
+        .ArrayDrillGenerate => {
+            let base_sql = s.editor.text().trim()
+            let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+            s.editor.set_text(move next_sql)
+            sync_active_tab(mut s)
+            s.show_array_drill = false
+            s.focus = .Editor
+            s.editor_insert = false
+            set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
+            .Redraw
+        },
         .OpenArrayDrill => {
             let .Some(raw) = s.format_current_cell() else {
                 set_toast(mut s, "No active cell", true)
@@ -3392,19 +3418,10 @@ priv fn handle_array_drill_key(mut s: AppState, code: u32, mods: u8) -> tui.Acti
         return .Redraw
     }
     if !has_ctrl && code == 121u32 && s.array_selected < n { // y copies item
-        s.pending_reqs.push(.CopyText { text: s.array_items[s.array_selected].clone(), label: "array item [${s.array_selected}]" })
-        return .Redraw
+        return update(mut s, .ArrayDrillCopy)
     }
     if !has_ctrl && code == 74u32 { // J inserts ARRAY JOIN template into editor
-        let base_sql = s.editor.text().trim()
-        let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
-        s.editor.set_text(move next_sql)
-        sync_active_tab(mut s)
-        s.show_array_drill = false
-        s.focus = .Editor
-        s.editor_insert = false
-        set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
-        return .Redraw
+        return update(mut s, .ArrayDrillGenerate)
     }
     .None
 }

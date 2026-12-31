@@ -1228,3 +1228,37 @@ test "Mouse focus fixes: table rows select instead of running, pills focus their
     }
     assert state.inspector_scroll == 60 - state.inspector_view_h
 }
+
+test "Mouse in modals: the backdrop and the Close pill close every picker, array-drill items are clickable" {
+    let state = mk_state()
+    state.show_target_picker = true
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Close")
+    assert app.click(10, 20) is .Some(_) // backdrop, far outside the modal
+    assert app.click(106, 16) is .Some(_) // the Close pill in the footer row
+    state.show_target_picker = false
+    state.show_recent_picker = true
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.click(10, 20) is .Some(_)
+    state.show_recent_picker = false
+    state.show_db_picker = true
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.click(10, 20) is .Some(_)
+    state.show_db_picker = false
+    state.show_remotes_picker = true
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.click(10, 20) is .Some(_)
+    state.show_remotes_picker = false
+    state.show_ai_model_picker = true
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.click(10, 20) is .Some(_)
+    state.show_ai_model_picker = false
+    state.show_array_drill = true
+    state.array_col_name = "tags"
+    state.array_items = ["a", "b", "c"]
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("ARRAY JOIN[J]")
+    assert app.click(40, 12) is .Some(_) // the second item row
+    assert app.click(10, 20) is .Some(_) // backdrop
+}
