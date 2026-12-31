@@ -907,7 +907,7 @@ test "Rulers: count_lines counts display rows; editor and results paint a ruler 
     state.focus = .Results
     let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert !app.contains("█") // 3 rows × 3 cols, a 2-line editor: nothing overflows, no ruler anywhere
+    assert !app.contains("┃") // 3 rows × 3 cols, a 2-line editor: nothing overflows, no ruler anywhere
     let sql: str = "SELECT 1"
     let k: u64 = 2
     while k <= 12 {
@@ -917,6 +917,6 @@ test "Rulers: count_lines counts display rows; editor and results paint a ruler 
     state.editor.set_text(sql)
     state.focus = .Editor
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
-    assert app.contains("█") // 12 lines in a 6-row editor: the ruler thumb is on screen
+    assert app.contains("┃") // 12 lines in a 6-row editor: the ruler thumb is on screen
     assert state.editor_scroll_y == 6u32 // 12 lines, caret on the last: top = (11 - 6) + 1
 }

@@ -48,10 +48,12 @@ priv fn key_tag(mut v: tui.View<AppMsg>, tag: str) {
     v.text("[${tag}]", foreground: th.faint.foreground, dim: true)
 }
 
-/// Position ruler in the engine scrollbar's vocabulary: `│` track, `█` thumb, painted only
-/// while the content overflows the viewport (`view_h < content_h`). The column itself always
-/// exists so the content beside it never reflows when the thumb appears. Units are whatever
-/// the caller passes — rows for a vertical ruler, columns for a horizontal one.
+/// Position ruler in the engine scrollbar's vocabulary but with joining glyphs: `│` track,
+/// `┃` thumb — box-drawing chars touch the cell edges, so the thumb reads as one bar even
+/// where a terminal (or a screenshot) puts space between rows. Painted only while the
+/// content overflows the viewport (`view_h < content_h`). The column itself always exists so
+/// the content beside it never reflows when the thumb appears. Units are whatever the caller
+/// passes — rows for a vertical ruler, columns for a horizontal one.
 priv fn draw_ruler_v(mut v: tui.View<AppMsg>, key: str, track_h: u64, view_h: u64, content_h: u64, offset: u64) {
     let th = v.theme()
     v.col_keyed(key, width: .fixed(1), height: .fixed(if track_h > 65535 { 65535u16 } else { track_h.to_u16() }), gap: 0) { mut v =>
@@ -64,14 +66,14 @@ priv fn draw_ruler_v(mut v: tui.View<AppMsg>, key: str, track_h: u64, view_h: u6
             let i: u64 = 0
             while i < track_h {
                 let on = i >= top && i < top + thumb
-                v.text(if on { "█" } else { "│" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
+                v.text(if on { "┃" } else { "│" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
                 i += 1
             }
         }
     }
 }
 
-/// Horizontal sibling of `draw_ruler_v`: `─` track, `█` thumb, `track_w` cells wide.
+/// Horizontal sibling of `draw_ruler_v`: `─` track, `━` thumb, `track_w` cells wide.
 priv fn draw_ruler_h(mut v: tui.View<AppMsg>, key: str, track_w: u64, view_w: u64, content_w: u64, offset: u64) {
     if content_w <= view_w || track_w == 0 {
         return
@@ -86,7 +88,7 @@ priv fn draw_ruler_h(mut v: tui.View<AppMsg>, key: str, track_w: u64, view_w: u6
         let i: u64 = 0
         while i < track_w {
             let on = i >= left && i < left + thumb
-            v.text(if on { "█" } else { "─" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
+            v.text(if on { "━" } else { "─" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
             i += 1
         }
     }
@@ -1564,7 +1566,7 @@ priv fn build_card(s: AppState, wrap_w: u64) -> (str, Vec<(str, u8)>) {
                 let raw = if c < cells.len() { cells[c].clone() } else { "" }
                 let (pretty, hint) = format_cell_preview(raw)
                 let cm = res.columns[c]
-                push_card_field(mut lines, "${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
+                push_card_field(mut lines, "${c + 1}/${ncols}  ${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
             }
         }
         (title, lines)
@@ -1606,19 +1608,22 @@ priv fn draw_res_card_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     let scrollable = s.card_content_h > s.card_view_h
     let end = if scroll + body_h < lines.len() { scroll + body_h } else { lines.len() }
     tui.kit.modal(mut v, "res-card-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
-        v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: 0u32, scrollbar: false) { mut v =>
-            let i = scroll
-            while i < end {
-                let ln = lines[i]
-                if ln.1 == CARD_FIELD {
-                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
-                } else if ln.1 == CARD_GAP {
-                    v.text(" ", width: .Fill, height: .fixed(1))
-                } else {
-                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+        // every line goes in; the engine clips to the viewport and applies the (already
+        // clamped) offset. The scrollbar is ours — the engine's block thumb reads as a stack
+        // of bars where rows have space between them, the `┃` ruler reads as one.
+        v.row(width: .Fill, height: .Fill, gap: 0) { mut v =>
+            v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: s.card_scroll, scrollbar: false) { mut v =>
+                for ln in lines {
+                    if ln.1 == CARD_FIELD {
+                        v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+                    } else if ln.1 == CARD_GAP {
+                        v.text(" ", width: .Fill, height: .fixed(1))
+                    } else {
+                        v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                    }
                 }
-                i += 1
             }
+            draw_ruler_v(mut v, "res-card-ruler", body_h, body_h, lines.len(), scroll)
         }
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
