@@ -1478,7 +1478,7 @@ priv fn build_card(s: AppState, wrap_w: u64) -> (str, Vec<(str, u8)>) {
                 let raw = if c < cells.len() { cells[c].clone() } else { "" }
                 let (pretty, hint) = format_cell_preview(raw)
                 let cm = res.columns[c]
-                push_card_field(mut lines, "${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
+                push_card_field(mut lines, "${c + 1}/${ncols}  ${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
             }
         }
         (title, lines)
@@ -1520,10 +1520,10 @@ priv fn draw_res_card_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     let scrollable = s.card_content_h > s.card_view_h
     let end = if scroll + body_h < lines.len() { scroll + body_h } else { lines.len() }
     tui.kit.modal(mut v, "res-card-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
-        v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: 0u32, scrollbar: false) { mut v =>
-            let i = scroll
-            while i < end {
-                let ln = lines[i]
+        // every line goes in; the engine clips to the viewport, applies the (already clamped)
+        // offset, and paints a scrollbar on the right edge while content overflows
+        v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: s.card_scroll) { mut v =>
+            for ln in lines {
                 if ln.1 == CARD_FIELD {
                     v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
                 } else if ln.1 == CARD_GAP {
@@ -1531,7 +1531,6 @@ priv fn draw_res_card_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 } else {
                     v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
                 }
-                i += 1
             }
         }
         v.divider()
