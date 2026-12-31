@@ -48,6 +48,52 @@ priv fn key_tag(mut v: tui.View<AppMsg>, tag: str) {
     v.text("[${tag}]", foreground: th.faint.foreground, dim: true)
 }
 
+/// Position ruler in the engine scrollbar's vocabulary but with joining glyphs: `│` track,
+/// `┃` thumb — box-drawing chars touch the cell edges, so the thumb reads as one bar even
+/// where a terminal (or a screenshot) puts space between rows. Painted only while the
+/// content overflows the viewport (`view_h < content_h`). The column itself always exists so
+/// the content beside it never reflows when the thumb appears. Units are whatever the caller
+/// passes — rows for a vertical ruler, columns for a horizontal one.
+priv fn draw_ruler_v(mut v: tui.View<AppMsg>, key: str, track_h: u64, view_h: u64, content_h: u64, offset: u64) {
+    let th = v.theme()
+    v.col_keyed(key, width: .fixed(1), height: .fixed(if track_h > 65535 { 65535u16 } else { track_h.to_u16() }), gap: 0) { mut v =>
+        if content_h > view_h && track_h > 0 {
+            let raw_thumb = (track_h * view_h) / content_h
+            let thumb = if raw_thumb < 1 { 1 } else if raw_thumb > track_h { track_h } else { raw_thumb }
+            let max_off = content_h - view_h
+            let span = track_h - thumb
+            let top = if max_off == 0 || span == 0 { 0 } else { (offset * span) / max_off }
+            let i: u64 = 0
+            while i < track_h {
+                let on = i >= top && i < top + thumb
+                v.text(if on { "┃" } else { "│" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
+                i += 1
+            }
+        }
+    }
+}
+
+/// Horizontal sibling of `draw_ruler_v`: `─` track, `━` thumb, `track_w` cells wide.
+priv fn draw_ruler_h(mut v: tui.View<AppMsg>, key: str, track_w: u64, view_w: u64, content_w: u64, offset: u64) {
+    if content_w <= view_w || track_w == 0 {
+        return
+    }
+    let th = v.theme()
+    let raw_thumb = (track_w * view_w) / content_w
+    let thumb = if raw_thumb < 1 { 1 } else if raw_thumb > track_w { track_w } else { raw_thumb }
+    let max_off = content_w - view_w
+    let span = track_w - thumb
+    let left = if max_off == 0 || span == 0 { 0 } else { (offset * span) / max_off }
+    v.row_keyed(key, width: .fixed(if track_w > 65535 { 65535u16 } else { track_w.to_u16() }), height: .fixed(1), gap: 0) { mut v =>
+        let i: u64 = 0
+        while i < track_w {
+            let on = i >= left && i < left + thumb
+            v.text(if on { "━" } else { "─" }, width: .fixed(1), height: .fixed(1), foreground: if on { th.accent.foreground } else { th.border })
+            i += 1
+        }
+    }
+}
+
 /// Number of display rows in a text: one per line break plus one.
 pub fn count_lines(text: str) -> u64 {
     let n: u64 = 1
@@ -170,7 +216,8 @@ priv fn draw_vim_input(
 
     if wrap_lines {
         let base_toks = if highlight_sql { tokenize_sql(raw) } else { [] }
-        let wrapped = soft_wrap_display(raw, caret, view_w, focused, base_toks)
+        // one column goes to the ruler, so wrap one column narrower than the box
+        let wrapped = soft_wrap_display(raw, caret, view_w - 1u16, focused, base_toks)
         scroll_x = 0u32
         if focused && !free_scroll {
             scroll_y = sync_viewport_axis(wrapped.cursor_row.to_u64(), scroll_y, view_h)
@@ -182,24 +229,27 @@ priv fn draw_vim_input(
                 scroll_y = max_top
             }
         }
-        v.input_box(
-            key,
-            wrapped.display,
-            width: .Fill,
-            height: height,
-            border: border,
-            border_color: border_color,
-            background: th.sunken,
-            foreground: th.text.foreground,
-            placeholder_color: th.faint.foreground,
-            cursor_col: wrapped.cursor_col,
-            cursor_row: wrapped.cursor_row,
-            scroll_x: 0u32,
-            scroll_y: scroll_y,
-            multiline: true,
-            is_placeholder: false,
-            disabled: !focused,
-        )
+        v.row(width: .Fill, height: height, gap: 0) { mut v =>
+            v.input_box(
+                key,
+                wrapped.display,
+                width: .Fill,
+                height: .Fill,
+                border: border,
+                border_color: border_color,
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+                cursor_col: wrapped.cursor_col,
+                cursor_row: wrapped.cursor_row,
+                scroll_x: 0u32,
+                scroll_y: scroll_y,
+                multiline: true,
+                is_placeholder: false,
+                disabled: !focused,
+            )
+            draw_ruler_v(mut v, "${key}-ruler", view_h.to_u64(), view_h.to_u64(), count_lines(wrapped.display), scroll_y.to_u64())
+        }
         if focused {
             if highlight_sql {
                 emit_spans_with_cursor(mut v, wrapped.spans, wrapped.caret_off, wrapped.caret_len, cursor_style)
@@ -218,10 +268,10 @@ priv fn draw_vim_input(
     if focused && !free_scroll {
         let (ls, le) = vim_line_bounds(raw, caret)
         let line_len = le - ls
-        if line_len < view_w.to_u64() {
+        if line_len < (view_w - 1u16).to_u64() {
             scroll_x = 0u32
         } else {
-            scroll_x = sync_viewport_axis(ccol, scroll_x, view_w)
+            scroll_x = sync_viewport_axis(ccol, scroll_x, view_w - 1u16)
         }
         scroll_y = sync_viewport_axis(crow, scroll_y, view_h)
     } else if free_scroll {
@@ -233,22 +283,25 @@ priv fn draw_vim_input(
     }
 
     if !focused {
-        v.input_box(
-            key,
-            raw,
-            width: .Fill,
-            height: height,
-            border: border,
-            border_color: border_color,
-            background: th.sunken,
-            foreground: th.text.foreground,
-            placeholder_color: th.faint.foreground,
-            scroll_x: scroll_x,
-            scroll_y: scroll_y,
-            multiline: true,
-            is_placeholder: false,
-            disabled: true,
-        )
+        v.row(width: .Fill, height: height, gap: 0) { mut v =>
+            v.input_box(
+                key,
+                raw,
+                width: .Fill,
+                height: .Fill,
+                border: border,
+                border_color: border_color,
+                background: th.sunken,
+                foreground: th.text.foreground,
+                placeholder_color: th.faint.foreground,
+                scroll_x: scroll_x,
+                scroll_y: scroll_y,
+                multiline: true,
+                is_placeholder: false,
+                disabled: true,
+            )
+            draw_ruler_v(mut v, "${key}-ruler", view_h.to_u64(), view_h.to_u64(), count_lines(raw), scroll_y.to_u64())
+        }
         if highlight_sql {
             let toks = tokenize_sql(raw)
             for tok in toks {
@@ -274,24 +327,27 @@ priv fn draw_vim_input(
         if dec.len > 0 { dec.len } else { 1 }
     }
 
-    v.input_box(
-        key,
-        display,
-        width: .Fill,
-        height: height,
-        border: border,
-        border_color: border_color,
-        background: th.sunken,
-        foreground: th.text.foreground,
-        placeholder_color: th.faint.foreground,
-        cursor_col: ccol.to_u32(),
-        cursor_row: crow.to_u32(),
-        scroll_x: scroll_x,
-        scroll_y: scroll_y,
-        multiline: true,
-        is_placeholder: false,
-        disabled: false,
-    )
+    v.row(width: .Fill, height: height, gap: 0) { mut v =>
+        v.input_box(
+            key,
+            display,
+            width: .Fill,
+            height: .Fill,
+            border: border,
+            border_color: border_color,
+            background: th.sunken,
+            foreground: th.text.foreground,
+            placeholder_color: th.faint.foreground,
+            cursor_col: ccol.to_u32(),
+            cursor_row: crow.to_u32(),
+            scroll_x: scroll_x,
+            scroll_y: scroll_y,
+            multiline: true,
+            is_placeholder: false,
+            disabled: false,
+        )
+        draw_ruler_v(mut v, "${key}-ruler", view_h.to_u64(), view_h.to_u64(), count_lines(raw), scroll_y.to_u64())
+    }
     let cur_start = clamped.to_u32()
     if highlight_sql {
         let toks = tokenize_sql(display)
@@ -757,6 +813,19 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                 }
                 v.divider()
 
+                let shown_rows = r_end - r_start
+                let grid_w: u64 = if c_start > 0 { 1 } else { 0 }
+                let wi = 0
+                while wi < widths.len() {
+                    grid_w += widths[wi].to_u64()
+                    if wi + 1 < widths.len() {
+                        grid_w += 2
+                    }
+                    wi += 1
+                }
+                // rows + a vertical ruler in one row: the window of 16 rows over all rows
+                v.row(width: .Fill, height: .fixed(shown_rows.to_u16()), gap: 0) { mut v =>
+                    v.col(width: .Fill, height: .fixed(shown_rows.to_u16()), gap: 0) { mut v =>
                 let r = r_start
                 while r < r_end {
                     let row_cells = vis_rows[r]
@@ -811,6 +880,11 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                     }
                     r += 1
                 }
+                    }
+                    draw_ruler_v(mut v, "res-ruler-v", shown_rows, shown_rows, nrows, r_start)
+                }
+                // horizontal ruler: the 6-column window over every column, as wide as the grid
+                draw_ruler_h(mut v, "res-ruler-h", grid_w, c_end - c_start, ncols, c_start)
                 // Live anti-truncation footer whenever active cell exceeds its column width or has newlines.
                 if s.format_current_cell() is .Some(cur_raw) {
                     let cur_col_w: u64 = if s.res_col >= c_start && s.res_col < c_end {
@@ -1508,7 +1582,7 @@ priv fn build_card(s: AppState, wrap_w: u64) -> (str, Vec<(str, u8)>) {
                 let raw = if c < cells.len() { cells[c].clone() } else { "" }
                 let (pretty, hint) = format_cell_preview(raw)
                 let cm = res.columns[c]
-                push_card_field(mut lines, "${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
+                push_card_field(mut lines, "${c + 1}/${ncols}  ${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
             }
         }
         (title, lines)
@@ -1550,19 +1624,22 @@ priv fn draw_res_card_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
     let scrollable = s.card_content_h > s.card_view_h
     let end = if scroll + body_h < lines.len() { scroll + body_h } else { lines.len() }
     tui.kit.modal(mut v, "res-card-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
-        v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: 0u32, scrollbar: false) { mut v =>
-            let i = scroll
-            while i < end {
-                let ln = lines[i]
-                if ln.1 == CARD_FIELD {
-                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
-                } else if ln.1 == CARD_GAP {
-                    v.text(" ", width: .Fill, height: .fixed(1))
-                } else {
-                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+        // every line goes in; the engine clips to the viewport and applies the (already
+        // clamped) offset. The scrollbar is ours — the engine's block thumb reads as a stack
+        // of bars where rows have space between them, the `┃` ruler reads as one.
+        v.row(width: .Fill, height: .Fill, gap: 0) { mut v =>
+            v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: s.card_scroll, scrollbar: false) { mut v =>
+                for ln in lines {
+                    if ln.1 == CARD_FIELD {
+                        v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+                    } else if ln.1 == CARD_GAP {
+                        v.text(" ", width: .Fill, height: .fixed(1))
+                    } else {
+                        v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                    }
                 }
-                i += 1
             }
+            draw_ruler_v(mut v, "res-card-ruler", body_h, body_h, lines.len(), scroll)
         }
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
