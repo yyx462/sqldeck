@@ -329,6 +329,7 @@ priv fn draw_schema(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) 
     ) { mut v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             v.text("SCHEMA", foreground: if focused { th.accent.foreground } else { th.title.foreground }, bold: true)
+            key_tag(mut v, "s")
             v.spacer(.Fill, .fixed(1))
             let db_name_disp = if s.active_db.is_empty() { "(auto)" } else { s.active_db.clone() }
             let db_badge = if s.databases.len() > 1 { "${db_name_disp}(${s.databases.len()})[c]" } else { "${db_name_disp}[c]" }
@@ -800,7 +801,7 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
     ) { mut v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             v.text("AI", foreground: if any_focused { th.accent.foreground } else { th.title.foreground }, bold: true)
-            key_tag(mut v, "ao")
+            key_tag(mut v, "A o")
             v.spacer(.Fill, .fixed(1))
             pill(mut v, "btn-apply-sql", "Apply", .ApplyAiSql, th.ok.foreground, th.raised, true)
             pill(mut v, "btn-copy-ai", "Copy", .CopyAi, th.quiet.foreground, th.raised, false)
@@ -851,7 +852,7 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
                 th.quiet.foreground
             }
             v.text(lbl, foreground: pfg, bold: in_focused)
-            key_tag(mut v, "aa")
+            key_tag(mut v, "a")
             v.spacer(.Fill, .fixed(1))
             pill(mut v, "btn-paste-ai", "Paste", .PasteClipboard { target: .AiInput }, th.quiet.foreground, th.raised, false)
             let ask_lbl = if s.ai_running { "..." } else { "Ask ^↵" }
@@ -901,9 +902,10 @@ priv fn draw_leader_overlay(s: AppState, mut v: tui.View<AppMsg>) {
             .Root => {
                 v.text("LEADER <Space> (1-hop)", foreground: th.accent.foreground, bold: true)
                 v.divider()
-                v.text("r  Run (F5)      x  EXPLAIN (F6)", foreground: th.ok.foreground)
+                v.text("r  Results       e  Editor", foreground: th.ok.foreground)
                 v.text("c  Conn / DB     @  Remotes", foreground: th.accent.foreground)
                 v.text("s  Schema (t)    a  AI (A menu)", foreground: th.text.foreground)
+                v.text("x  EXPLAIN (F6)  run: F5 / ^Enter", foreground: th.ok.foreground)
                 v.text("t  Toggle pane   z  Zoom pane", foreground: th.text.foreground)
                 v.text("y  Copy focused  f  Expand full", foreground: th.text.foreground)
                 v.text("h  SQL History   m  Full message", foreground: th.text.foreground)
@@ -1724,7 +1726,7 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
     tui.kit.modal(mut v, "help-modal", "SQLDECK Keymap (Esc to close)", width: .fixed(76), height: .Hug) { mut v =>
         v.text("1-Hop <Space> Leader (Quit: ^Q · Focus: ^h/^j/^k/^l):", foreground: th.accent.foreground, bold: true)
-        v.text("  r Run (F5, stmt-at-cursor) · x EXPLAIN (F6) · c Conn/DB · @ Remotes", foreground: th.text.foreground)
+        v.text("  r Results · e Editor · x EXPLAIN (F6) · c Conn/DB · @ Remotes", foreground: th.text.foreground)
         v.text("  s Schema · a AI Prompt · A AI menu · t Toggle sidebar · z Zoom", foreground: th.text.foreground)
         v.text("  y Copy focused · f Expand full · h History · w RO/RW · l Wrap · , Settings", foreground: th.text.foreground)
         v.text("Editor & AI Prompt: Vim NORMAL/INSERT (Esc stays in pane)", foreground: th.accent.foreground, bold: true)

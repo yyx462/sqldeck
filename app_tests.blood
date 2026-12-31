@@ -108,8 +108,8 @@ test "TUI renders shortcut badges, SQL highlighting, and visible NORMAL cursor" 
     assert app.contains("SCHEMA")
     assert app.contains("[e]")
     assert app.contains("[r]")
-    assert app.contains("[ao]")
-    assert app.contains("[aa]")
+    assert app.contains("[A o]")
+    assert app.contains("[a]")
     assert app.contains("EDITOR NORMAL")
 
     let ansi = app.ansi_str()
@@ -128,7 +128,8 @@ test "Leader popup renders completely without ellipsis cropping" {
     state.leader = .Root
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
     assert app.contains("LEADER <Space> (1-hop)")
-    assert app.contains("r  Run (F5)      x  EXPLAIN (F6)")
+    assert app.contains("r  Results       e  Editor")
+    assert app.contains("x  EXPLAIN (F6)  run: F5 / ^Enter")
     assert app.contains("c  Conn / DB     @  Remotes")
     assert !app.contains("…")
 
@@ -136,6 +137,23 @@ test "Leader popup renders completely without ellipsis cropping" {
     let _ = app.draw { mut v => draw_app(mut state, mut v) }
     assert app.contains("t  Toggle dark / light theme")
     assert !app.contains("…")
+}
+
+test "Leader r focuses Results pane instead of running" {
+    let state = mk_state()
+    state.editor.set_text("SELECT 1 AS one")
+    // F5 still runs the statement at cursor
+    let _ = handle_event(mut state, key(terminal.KEY_F1 + 4u32, 0u8), b"")
+    assert state.query_running
+    assert state.pending_reqs.len() > 0
+
+    // `Space r` now focuses Results and runs nothing
+    state.pending_reqs.clear()
+    let _ = handle_event(mut state, key(32u32, 0u8), b"")
+    let _ = handle_event(mut state, key(114u32, 0u8), b"")
+    assert state.leader == .Off
+    assert state.focus == .Results
+    assert state.pending_reqs.len() == 0
 }
 
 test "Vim NORMAL/INSERT, Tab autocomplete, multi-tab gt/gT, and Ctrl+C cancel" {
@@ -617,8 +635,7 @@ test "1-hop EXPLAIN (Space x / F6), focus-aware t toggle, statement-at-cursor, a
     // Move cursor to line 2 (`j`) -> Run executes ONLY `SELECT 2 AS second`!
     let _ = handle_event(mut state, key(106u32, 0u8), b"")
     state.pending_reqs.clear()
-    let _ = handle_event(mut state, key(32u32, 0u8), b"")
-    let _ = handle_event(mut state, key(114u32, 0u8), b"")
+    let _ = handle_event(mut state, key(terminal.KEY_F1 + 4u32, 0u8), b"")
     if state.pending_reqs[0] is .ExecSql { sql, .. } {
         assert sql == "SELECT 2 AS second"
     } else {
