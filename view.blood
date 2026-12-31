@@ -108,6 +108,103 @@ pub fn count_lines(text: str) -> u64 {
     n
 }
 
+/// Screen geometry of one ruler: where its track starts, how long it is, and what it
+/// measures — so the mouse can grab the thumb. `len == 0` means the ruler is not shown.
+@derive(std.Eq, Copy)
+pub struct RulerGeom {
+    pub x: u16,
+    pub y: u16,
+    pub len: u16,
+    pub content: u32,
+    pub view: u32,
+}
+
+pub fn ruler_none() -> RulerGeom {
+    RulerGeom { x: 0, y: 0, len: 0, content: 0, view: 0 }
+}
+
+/// Where every ruler currently is — `(results rows, results columns, editor, card)` — from
+/// the same layout `draw_body` lays out: header row 0, status bar last, schema on the left,
+/// AI on the right, the center column split into editor (`editor_height` rows) over results,
+/// each pane = border + `x(1)` padding. Mirrors what `draw_ruler_v` / `draw_ruler_h` paint;
+/// the test "rulers report their geometry" cross-checks the two on a rendered frame.
+pub fn ruler_geoms(s: AppState) -> (RulerGeom, RulerGeom, RulerGeom, RulerGeom) {
+    let w = s.term_w
+    let h = s.term_h
+    let left: u32 = if s.show_schema { s.schema_width.to_u32() } else { 0 }
+    let right: u32 = if s.show_ai { s.ai_width.to_u32() } else { 0 }
+    let zoomed = s.zoom_pane.is_some()
+    let (ed_w, ed_h) = editor_inner_dims(s, w, h, zoomed)
+    let ed_x: u32 = if w.to_u32() > right + 3 { w.to_u32() - right - 3 } else { 0 }
+    let ed_y: u32 = 5
+    // editor ruler: shown while the text is taller than the viewport
+    let ed = if s.editor_wrap {
+        let toks = tokenize_sql(s.editor.text())
+        let wrapped = soft_wrap_display(s.editor.text(), s.editor.caret(), ed_w - 1u16, s.focus == .Editor, toks)
+        let rows = count_lines(wrapped.display).to_u32()
+        if rows > ed_h.to_u32() { RulerGeom { x: ed_x.to_u16(), y: ed_y.to_u16(), len: ed_h, content: rows, view: ed_h.to_u32() } } else { ruler_none() }
+    } else {
+        let rows = count_lines(s.editor.text()).to_u32()
+        if rows > ed_h.to_u32() { RulerGeom { x: ed_x.to_u16(), y: ed_y.to_u16(), len: ed_h, content: rows, view: ed_h.to_u32() } } else { ruler_none() }
+    }
+    // results rulers: only unzoomed (zoom drops the editor, the pane starts at row 1)
+    let res_y0: u32 = if zoomed { 1 } else { 1 + s.editor_height.to_u32() }
+    let vis_rows = s.visible_result_rows()
+    let nrows = vis_rows.len()
+    let ncols = s.result_col_count()
+    let res_v = if nrows > RES_VIEW_ROWS {
+        let r_start = if s.res_row_offset < nrows { s.res_row_offset } else { 0 }
+        let shown = if r_start + RES_VIEW_ROWS < nrows { RES_VIEW_ROWS } else { nrows - r_start }
+        RulerGeom { x: ed_x.to_u16(), y: (res_y0 + 6).to_u16(), len: shown.to_u16(), content: nrows.to_u32(), view: shown.to_u32() }
+    } else {
+        ruler_none()
+    }
+    let res_h = if ncols > RES_VIEW_COLS && s.result is .Some(res) {
+        let c_start = if s.res_col_offset < ncols { s.res_col_offset } else { 0 }
+        let c_end = if c_start + RES_VIEW_COLS < ncols { c_start + RES_VIEW_COLS } else { ncols }
+        let r_start = if s.res_row_offset < nrows { s.res_row_offset } else { 0 }
+        let r_end = if r_start + RES_VIEW_ROWS < nrows { r_start + RES_VIEW_ROWS } else { nrows }
+        let widths = compute_col_widths(s, res.columns, vis_rows, c_start, c_end, r_start, r_end)
+        let grid_w: u64 = if c_start > 0 { 1 } else { 0 }
+        let wi = 0
+        while wi < widths.len() {
+            grid_w += widths[wi].to_u64()
+            if wi + 1 < widths.len() {
+                grid_w += 2
+            }
+            wi += 1
+        }
+        let shown = if r_start + RES_VIEW_ROWS < nrows { RES_VIEW_ROWS } else { nrows - r_start }
+        RulerGeom {
+            x: (left + 2 + (if c_start > 0 { 1 } else { 0 })).to_u16(),
+            y: ((res_y0 + 6).to_u64() + shown).to_u16(),
+            len: grid_w.to_u16(),
+            content: ncols.to_u32(),
+            view: (c_end - c_start).to_u32(),
+        }
+    } else {
+        ruler_none()
+    }
+    // card ruler: the modal is centered; body starts under border + title + title divider
+    let mw = modal_dim(w, 112u16, 6u16)
+    let mh = modal_dim(h, 32u16, 4u16)
+    let card = if s.res_card != .Off {
+        let wrap_w: u64 = if mw > 6u16 { (mw - 6u16).to_u64() } else { 20 }
+        let (_, lines) = build_card(s, wrap_w)
+        let body_h: u32 = if mh > 6u16 { (mh - 6u16).to_u32() } else { 1 }
+        if lines.len() > body_h.to_u64() {
+            let cx = (w.to_u32() - mw.to_u32()) / 2 + mw.to_u32() - 3
+            let cy = (h.to_u32() - mh.to_u32()) / 2 + 3
+            RulerGeom { x: cx.to_u16(), y: cy.to_u16(), len: body_h.to_u16(), content: lines.len().to_u32(), view: body_h }
+        } else {
+            ruler_none()
+        }
+    } else {
+        ruler_none()
+    }
+    (res_v, res_h, ed, card)
+}
+
 priv fn sql_tok_style(th: tui.Theme, kind: SqlTokKind) -> tui.Style {
     match kind {
         .Keyword => tui.Style { foreground: th.accent.foreground, bold: true },

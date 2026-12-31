@@ -253,6 +253,7 @@ pub struct AppState {
     pub editor_scroll_x: u32,
     pub editor_scroll_y: u32,
     pub editor_free_scroll: bool,
+    pub drag: u8,
     pub term_w: u16,
     pub term_h: u16,
     pub vim: VimState,
@@ -589,6 +590,7 @@ pub fn AppState.new_with_storage(
         editor_scroll_x: 0u32,
         editor_scroll_y: 0u32,
         editor_free_scroll: false,
+        drag: DRAG_NONE,
         term_w: 0u16,
         term_h: 0u16,
         vim: VimState.new(),
@@ -1202,9 +1204,85 @@ pub fn scroll_add(cur: u32, delta: i32) -> u32 {
     if n < 0 { 0u32 } else { n.to_u32() }
 }
 
-/// Mouse wheel and trackpad swipes: the pane under the pointer scrolls, focus never moves.
-/// A modal (card, inspector, table card) takes the wheel anywhere on screen.
-priv fn handle_mouse(mut s: AppState, kind: u8, col: u32, row: u32) -> tui.Action {
+pub const DRAG_NONE: u8 = 0
+pub const DRAG_RES_ROWS: u8 = 1
+pub const DRAG_RES_COLS: u8 = 2
+pub const DRAG_ED: u8 = 3
+pub const DRAG_CARD: u8 = 4
+
+/// Is any modal open? Modals keep their focus: a press that fires no message inside one
+/// is left alone (except the card's own ruler, which is draggable).
+pub fn any_modal_open(s: AppState) -> bool {
+    s.show_help
+        || s.show_text_inspector
+        || s.show_target_picker
+        || s.show_db_picker
+        || s.show_recent_picker
+        || s.show_remotes_picker
+        || s.show_ai_model_picker
+        || s.show_ai_effort_picker
+        || s.show_table_card
+        || s.show_explain
+        || s.show_history
+        || s.show_array_drill
+}
+
+/// `true` when the cell `(col, row)` lies on a ruler's track (the thumb or the track
+/// beside it — a press on the track jumps the thumb there, then drags).
+pub fn hit_ruler(g: RulerGeom, col: u32, row: u32, vertical: bool) -> bool {
+    if g.len == 0 {
+        return false
+    }
+    if vertical {
+        col == g.x.to_u32() && row >= g.y.to_u32() && row < g.y.to_u32() + g.len.to_u32()
+    } else {
+        row == g.y.to_u32() && col >= g.x.to_u32() && col < g.x.to_u32() + g.len.to_u32()
+    }
+}
+
+/// The scroll offset that puts the thumb's middle under the pointer: `pos` is the cell
+/// along the track (row for a vertical ruler, column for a horizontal one), relative to
+/// the track's start — negative or past the end simply clamps to the ends.
+pub fn thumb_offset(g: RulerGeom, pos: i64) -> u32 {
+    let track = g.len.to_i64()
+    let content = g.content.to_i64()
+    let view = g.view.to_i64()
+    if track <= 0 || content <= view {
+        return 0
+    }
+    let thumb = std.num.max<i64>(1, track * view / content)
+    let max_off = content - view
+    let span = track - thumb
+    if span <= 0 {
+        return 0
+    }
+    let want = (pos - thumb / 2) * max_off / span
+    if want < 0 {
+        0u32
+    } else if want > max_off {
+        max_off.to_u32()
+    } else {
+        want.to_u32()
+    }
+}
+
+/// Mouse wheel, swipes, presses and drags. The pane under the pointer scrolls, focus never
+/// moves on a wheel. A press that reaches here fired no pill or cell message: it focuses
+/// the pane it is in, starts a filter on a `/` row, or grabs a ruler's thumb and drags it.
+priv fn handle_mouse(mut s: AppState, kind: u8, button: u8, col: u32, row: u32) -> tui.Action {
+    if kind == terminal.MOUSE_RELEASE {
+        if s.drag != DRAG_NONE {
+            s.drag = DRAG_NONE
+            return .Redraw
+        }
+        return .None
+    }
+    if kind == terminal.MOUSE_DRAG && s.drag != DRAG_NONE {
+        return drag_to(mut s, col, row)
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        return mouse_press(mut s, col, row)
+    }
     let vert: i32 = if kind == terminal.MOUSE_SCROLL_DOWN {
         1
     } else if kind == terminal.MOUSE_SCROLL_UP {
@@ -1262,6 +1340,83 @@ priv fn handle_mouse(mut s: AppState, kind: u8, col: u32, row: u32) -> tui.Actio
         .AiOutput => update(mut s, .ScrollAi { delta: vert * 2 }),
         .AiInput => update(mut s, .ScrollAi { delta: vert * 2 }),
     }
+}
+
+priv fn mouse_press(mut s: AppState, col: u32, row: u32) -> tui.Action {
+    let (res_v, res_h, ed, card) = ruler_geoms(s)
+    // the card's ruler is grabbed first: the card is modal, but its thumb is meant to be dragged
+    if s.res_card != .Off && hit_ruler(card, col, row, true) {
+        s.drag = DRAG_CARD
+        return drag_to(mut s, col, row)
+    }
+    if any_modal_open(s) || s.res_card != .Off {
+        return .None
+    }
+    if hit_ruler(res_v, col, row, true) {
+        s.drag = DRAG_RES_ROWS
+        return drag_to(mut s, col, row)
+    }
+    if hit_ruler(res_h, col, row, false) {
+        s.drag = DRAG_RES_COLS
+        return drag_to(mut s, col, row)
+    }
+    if hit_ruler(ed, col, row, true) {
+        s.drag = DRAG_ED
+        return drag_to(mut s, col, row)
+    }
+    let pane = s.pane_at(col, row)
+    // the AI prompt box (and its header) sits in the last 8 rows of the AI pane
+    if (pane == .AiOutput || pane == .AiInput) && row + 8 >= s.term_h.to_u32() {
+        return update(mut s, .FocusPane { pane: .AiInput, insert: true })
+    }
+    // the `/` rows: results sits under the editor pane, schema under the header
+    if pane == .Results && row == 1 + s.editor_height.to_u32() + 2 {
+        return update(mut s, .StartResultFilter)
+    }
+    if pane == .Schema && row == 3 {
+        return update(mut s, .StartSchemaFilter)
+    }
+    update(mut s, .FocusPane { pane, insert: pane == .Editor || pane == .AiInput })
+}
+
+/// Move the grabbed ruler's thumb to the pointer and scroll what it measures.
+priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
+    let (res_v, res_h, ed, card) = ruler_geoms(s)
+    if s.drag == DRAG_RES_ROWS && res_v.len > 0 {
+        let off = thumb_offset(res_v, row.to_i64() - res_v.y.to_i64())
+        s.res_row_offset = off.to_u64()
+        let lo = off.to_u64()
+        let hi = lo + res_v.view.to_u64()
+        if s.res_row < lo {
+            s.res_row = lo
+        } else if s.res_row >= hi {
+            s.res_row = hi - 1
+        }
+        return .Redraw
+    }
+    if s.drag == DRAG_RES_COLS && res_h.len > 0 {
+        let off = thumb_offset(res_h, col.to_i64() - res_h.x.to_i64())
+        s.res_col_offset = off.to_u64()
+        let lo = off.to_u64()
+        let hi = lo + res_h.view.to_u64()
+        if s.res_col < lo {
+            s.res_col = lo
+        } else if s.res_col >= hi {
+            s.res_col = hi - 1
+        }
+        return .Redraw
+    }
+    if s.drag == DRAG_ED && ed.len > 0 {
+        s.editor_scroll_y = thumb_offset(ed, row.to_i64() - ed.y.to_i64())
+        s.editor_free_scroll = true
+        return .Redraw
+    }
+    if s.drag == DRAG_CARD && card.len > 0 {
+        s.card_scroll = thumb_offset(card, row.to_i64() - card.y.to_i64())
+        s.card_scroll = s.card_scroll_by(0)
+        return .Redraw
+    }
+    .None
 }
 
 pub fn AppState.current_col_meta(s: AppState) -> Option<ColumnMeta> {
@@ -3878,7 +4033,7 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             }
             .None
         },
-        terminal.Event.Mouse { kind, button: _, col, row, mods: _, sub_x: _, sub_y: _ } => handle_mouse(mut s, kind, col, row),
+        terminal.Event.Mouse { kind, button, col, row, mods: _, sub_x: _, sub_y: _ } => handle_mouse(mut s, kind, button, col, row),
         _ => .None,
     }
 }
