@@ -160,6 +160,7 @@ pub enum AppMsg {
     InspectToast,
     InspectEditor,
     PasteClipboard { target: Pane },
+    GotoPane { pane: Pane },
     ClipboardPasted { target: Pane, text: Option<str>, err: Option<str> },
     ClearAi,
     ToggleHelp,
@@ -1774,6 +1775,18 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 s.ai_insert = insert
             }
             .Redraw
+        },
+        // the header's pane tags: same as the leader keys (Space s / e / r / a) — a hidden
+        // sidebar opens, a zoomed layout steps back, then the pane takes focus
+        .GotoPane { pane } => {
+            if pane == .Schema {
+                s.show_schema = true
+            }
+            if pane == .AiInput || pane == .AiOutput {
+                s.show_ai = true
+            }
+            s.zoom_pane = .None
+            update(mut s, .FocusPane { pane, insert: false })
         },
         .NewTab => {
             sync_active_tab(mut s)

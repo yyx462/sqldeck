@@ -800,6 +800,28 @@ test "Results grid: J/K page like PgUp/PgDn and never open a card; e is the row 
     assert state.res_card == .Off
 }
 
+test "Header carries a leader tag for every pane even when the pane is hidden; the tag opens and focuses it" {
+    let state = mk_state()
+    state.show_schema = false
+    state.show_ai = false
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("[s]")
+    assert app.contains("Ed[e]")
+    assert app.contains("Res[r]")
+    assert app.contains("Ask[a]")
+    let _ = update(mut state, .GotoPane { pane: .Schema })
+    assert state.focus == .Schema
+    assert state.show_schema
+    state.zoom_pane = .Some(.Editor)
+    let _ = update(mut state, .GotoPane { pane: .AiInput })
+    assert state.focus == .AiInput
+    assert state.show_ai
+    assert state.zoom_pane == .None
+    let _ = update(mut state, .GotoPane { pane: .Results })
+    assert state.focus == .Results
+}
+
 test "Editor completion pops up while typing: Tab accepts, arrows pick, Enter stays a newline, Esc closes, table. lists columns" {
     let state = mk_state()
     let tbls: Vec<TableInfo> = []

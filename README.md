@@ -134,6 +134,7 @@ sqldeck --version
 ## Keymap
 
 - **1-Hop `<Space>` Leader** (`Ctrl+Q` quit · `Ctrl+h/j/k/l` move pane focus):
+  - Header pane tags `Sch[s]` · `Ed[e]` · `Res[r]` · `Ask[a]` — clickable, always visible (the focused pane's tag is lit), even when that pane is hidden or zoomed
   - `F5` / `Ctrl+Enter` run statement at cursor · `Space x` / `F6` **EXPLAIN** statement at cursor (`EXPLAIN indexes = 1` on ClickHouse, `EXPLAIN` on MySQL)
   - `Space c` **Unified Conn + DB** fuzzy picker (`Tab` filter conn) · `Space @` **Remotes** picker (`Enter` insert `@conn.`, `Tab` discover remote tables) · `Space 1..9` direct connection jump
   - `Space e` focus Editor · `Space r` focus Results · `Space s` focus/open Schema · `Space a` focus/open AI Prompt · `Space A` AI actions (`m` model · `e` effort · `r` presets · `p` apply SQL · `s` ask selection · `v` EXPLAIN AI SQL · `n` new)
