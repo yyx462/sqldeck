@@ -255,6 +255,7 @@ pub struct AppState {
     pub ac_candidates: Vec<str>,
     pub ac_selected: u64,
     pub ac_replace_start: u64,
+    pub ac_explicit: bool,
 
     pub result: Option<QueryResult>,
     pub res_row: u64,
@@ -587,6 +588,7 @@ pub fn AppState.new_with_storage(
         ac_candidates: [],
         ac_selected: 0,
         ac_replace_start: 0,
+        ac_explicit: false,
         result: .None,
         res_row: 0,
         res_col: 0,
@@ -1495,7 +1497,27 @@ priv fn accept_autocomplete(mut s: AppState) -> bool {
     let _ = s.editor.replace_range(start, caret, chosen)
     s.ac_candidates.clear()
     s.ac_selected = 0
+    s.ac_explicit = false
     true
+}
+
+/// Re-derives the completion popup from the identifier prefix at the caret after every
+/// INSERT-mode edit. Opens on its own once the prefix is 2+ chars (one letter is noise);
+/// an empty result closes it. `ac_explicit` drops to false because the list now reflects
+/// what was typed, not a Tab press — so `Enter` goes back to meaning "newline".
+priv fn refresh_autocomplete(mut s: AppState) {
+    s.ac_explicit = false
+    let (rep_start, prefix, cands) = complete_sql_at(s.editor.text(), s.editor.caret(), s.tables, s.db_columns, s.remotes)
+    // an empty prefix only ever comes with candidates after `table.` (column enumeration)
+    let opens = !cands.is_empty() && (prefix.is_empty() || prefix.len() >= 2)
+    if opens {
+        s.ac_candidates = cands
+        s.ac_selected = 0
+        s.ac_replace_start = rep_start
+    } else {
+        s.ac_candidates.clear()
+        s.ac_selected = 0
+    }
 }
 
 priv fn switch_to_conn_and_db(mut s: AppState, idx: u64, explicit_db: str) {
@@ -3537,10 +3559,11 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                         sync_active_tab(mut s)
                         return .Redraw
                     }
-                    // Tab triggers / cycles schema-aware autocomplete!
+                    // Tab: accept the highlighted candidate when the popup is open, otherwise
+                    // open it explicitly (1 candidate inserts at once).
                     if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
                         if !s.ac_candidates.is_empty() {
-                            s.ac_selected = (s.ac_selected + 1) % s.ac_candidates.len()
+                            let _ = accept_autocomplete(mut s)
                             return .Redraw
                         }
                         let (rep_start, _, cands) = complete_sql_at(
@@ -3558,14 +3581,18 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                             s.ac_candidates = cands
                             s.ac_selected = 0
                             s.ac_replace_start = rep_start
+                            s.ac_explicit = true
                             return .Redraw
                         }
                         return .None
                     }
                     if code == terminal.KEY_ENTER && !has_ctrl && !has_alt {
-                        if accept_autocomplete(mut s) {
+                        // Enter accepts only a list the user opened with Tab; an auto-opened
+                        // list steps aside and Enter stays a newline.
+                        if s.ac_explicit && accept_autocomplete(mut s) {
                             return .Redraw
                         }
+                        s.ac_candidates.clear()
                         let _ = s.editor.insert("\n")
                         return .Redraw
                     }
@@ -3579,7 +3606,7 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
                     }
                     let act = s.editor.handle_key(tui.KeyEvent { code, mods, kind })
                     if act != .None {
-                        s.ac_candidates.clear()
+                        refresh_autocomplete(mut s)
                         return .Redraw
                     }
                     return .None

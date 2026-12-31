@@ -141,7 +141,7 @@ sqldeck --version
   - `Space h` query history · `Space w` RO/RW toggle · `Space l` toggle editor auto-wrap / no-wrap · `Space b` tabs (`n` new · `x` close · `c` clear · `1..9`) · `Space ,` settings (`t` theme · `e` export CSV · `h/j/k/l` resize) · `Space ?` help
 - **Editor & AI Prompt** (Vim NORMAL / INSERT; `Esc` stays in pane):
   - NORMAL: `i/a/o/O/I/A`, `h/j/k/l`, `w/W/e/E/b/B/ge`, `0/^/$`, `gg/G`, `f/F/t/T/;/,`, `%`, `d/c/y` + motions & text objects (`dw`/`de`/`cw`/`ciw`/`ci'`/`di(`/`dd`/`yy`), `D/C/S/s/x/X/r/J`, `p/P`, `u`/`Ctrl+R`, `gt`/`gT` tabs
-  - INSERT: `Tab` schema + `@remote` autocomplete, `F5` / `Ctrl+Enter` run statement at cursor, `F6` EXPLAIN, `Ctrl+C` cancel running query
+  - INSERT: schema-aware completion pops up as you type (`Tab` accept · `↑`/`↓` pick · `Esc` close; `table.` lists its columns), `F5` / `Ctrl+Enter` run statement at cursor, `F6` EXPLAIN, `Ctrl+C` cancel running query
 - **Focused Pane Single-Key Shortcuts:**
   - **Schema:** `Enter` preview & immediately run `LIMIT 50` · `e` load SQL only · `i` Table Card (DDL + columns + 5 sample rows) · `/` grep tables · `y` copy `db.table` · `t` hide Schema
   - **Results:** `h/j/k/l`, `0/^/$`, `gg/G` move · `J`/`K`/`PgUp/PgDn` page · `Enter` Cell Card · `e` Row Card · `a` Array Drill-down · `w`/`W` widen col(s) · `/` filter · `y` cell · `yy` row · `v`/`V` visual stats + copy

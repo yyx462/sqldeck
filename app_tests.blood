@@ -799,3 +799,80 @@ test "Results grid: J/K page like PgUp/PgDn and never open a card; e is the row 
     let _ = handle_event(mut state, key(101u32, 0u8), b"") // e again closes
     assert state.res_card == .Off
 }
+
+test "Editor completion pops up while typing: Tab accepts, arrows pick, Enter stays a newline, Esc closes, table. lists columns" {
+    let state = mk_state()
+    let tbls: Vec<TableInfo> = []
+    tbls.push(TableInfo { database: "default", name: "item_price", engine: "MergeTree", total_rows: 100 })
+    tbls.push(TableInfo { database: "default", name: "item_sku", engine: "MergeTree", total_rows: 100 })
+    let cols: Vec<TableColumnEntry> = []
+    cols.push(TableColumnEntry { table: "item_price", name: "price_usd", col_type: "Float64" })
+    cols.push(TableColumnEntry { table: "item_price", name: "price_eur", col_type: "Float64" })
+    cols.push(TableColumnEntry { table: "item_sku", name: "sku", col_type: "String" })
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols, err: .None })
+    state.focus = .Editor
+    state.editor.set_text("")
+    let _ = handle_event(mut state, key(105u32, 0u8), b"")
+    assert state.editor_insert
+
+    // one letter is noise: no popup; the second letter opens the list by itself
+    let _ = handle_event(mut state, key(105u32, 0u8), b"")
+    assert state.ac_candidates.is_empty()
+    let _ = handle_event(mut state, key(116u32, 0u8), b"")
+    assert state.editor.text() == "it"
+    assert state.ac_candidates.len() == 3 // item_price, item_sku, LIMIT
+    assert !state.ac_explicit
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Tab accept")
+    assert app.contains("item_sku")
+
+    // arrows pick, Tab accepts the highlighted one, the popup closes
+    let _ = handle_event(mut state, key(terminal.KEY_DOWN, 0u8), b"")
+    assert state.ac_selected == 1
+    let _ = handle_event(mut state, key(terminal.KEY_TAB, 0u8), b"")
+    assert state.editor.text() == "item_sku"
+    assert state.ac_candidates.is_empty()
+
+    // `table.` with no prefix lists that table's columns
+    let _ = handle_event(mut state, key(46u32, 0u8), b"")
+    assert state.editor.text() == "item_sku."
+    assert state.ac_candidates.len() == 1
+    assert state.ac_candidates[0] == "sku"
+    let _ = handle_event(mut state, key(terminal.KEY_TAB, 0u8), b"")
+    assert state.editor.text() == "item_sku.sku"
+
+    // an auto-opened list steps aside: Enter is still a newline, and we stay in INSERT
+    state.editor.set_text("")
+    let _ = handle_event(mut state, key(115u32, 0u8), b"")
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.editor.text() == "se"
+    assert !state.ac_candidates.is_empty()
+    assert state.ac_candidates[0] == "SELECT"
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert state.editor.text() == "se\n"
+    assert state.ac_candidates.is_empty()
+    assert state.editor_insert
+
+    // Esc closes the popup first, a second Esc leaves INSERT
+    state.editor.set_text("")
+    let _ = handle_event(mut state, key(115u32, 0u8), b"")
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert !state.ac_candidates.is_empty()
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    assert state.ac_candidates.is_empty()
+    assert state.editor_insert
+    let _ = handle_event(mut state, key(terminal.KEY_ESCAPE, 0u8), b"")
+    assert !state.editor_insert
+
+    // a Tab-opened list still accepts on Enter (the old contract, now opt-in)
+    state.editor.set_text("se")
+    let _ = handle_event(mut state, key(65u32, 0u8), b"") // A -> INSERT at the end of the line
+    assert state.editor_insert
+    assert state.ac_candidates.is_empty()
+    let _ = handle_event(mut state, key(terminal.KEY_TAB, 0u8), b"")
+    assert !state.ac_candidates.is_empty()
+    assert state.ac_explicit
+    let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
+    assert state.editor.text() == "SELECT"
+}
