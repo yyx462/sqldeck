@@ -898,3 +898,25 @@ test "Editor completion pops up while typing: Tab accepts, arrows pick, Enter st
     let _ = handle_event(mut state, key(terminal.KEY_ENTER, 0u8), b"")
     assert state.editor.text() == "SELECT"
 }
+
+test "Rulers: count_lines counts display rows; editor and results paint a ruler only while they overflow" {
+    assert count_lines("") == 1
+    assert count_lines("a\nb\nc") == 3
+    let state = mk_state()
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(sample_result()), err: .None })
+    state.focus = .Results
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert !app.contains("┃") // 3 rows × 3 cols, a 2-line editor: nothing overflows, no ruler anywhere
+    let sql: str = "SELECT 1"
+    let k: u64 = 2
+    while k <= 12 {
+        sql.push("\nSELECT ${k}")
+        k += 1
+    }
+    state.editor.set_text(sql)
+    state.focus = .Editor
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("┃") // 12 lines in a 6-row editor: the ruler thumb is on screen
+    assert state.editor_scroll_y == 6u32 // 12 lines, caret on the last: top = (11 - 6) + 1
+}
