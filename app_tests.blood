@@ -679,3 +679,123 @@ test "1-hop EXPLAIN (Space x / F6), focus-aware t toggle, statement-at-cursor, a
     }
     assert ran
 }
+
+test "wrap_lines breaks on width, keeps explicit newlines, and yields one line for empty text" {
+    let lines = wrap_lines("hello world foo\nbar", 11)
+    assert lines.len() == 3
+    assert lines[0] == "hello world"
+    assert lines[1].contains("foo")
+    assert lines[2] == "bar"
+    assert wrap_lines("", 10).len() == 1
+    let wide = wrap_lines("abcdefghij", 4)
+    assert wide.len() == 3
+    assert wide[0] == "abcd"
+}
+
+test "Results cards: one card slot, j/k move the item, J/K scroll only while content overflows" {
+    let cols: Vec<ColumnMeta> = []
+    cols.push(ColumnMeta { name: "id", col_type: "UInt64" })
+    cols.push(ColumnMeta { name: "bio", col_type: "String" })
+    let bio: str = "line 01"
+    let k: u64 = 2
+    while k <= 40 {
+        bio.push("\nline ${k}")
+        k += 1
+    }
+    let rows: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < 10 {
+        rows.push(["${i}", if i == 2 { bio.clone() } else { "short ${i}" }])
+        i += 1
+    }
+    let state = mk_state()
+    let res = QueryResult { columns: cols, rows, elapsed_ms: 1, rows_read: 10, summary: "10 rows (1 ms)" }
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(res), err: .None })
+    state.focus = .Results
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+
+    // e -> one row card for row 1. Short row: fits, so no scroll hint and J is a no-op.
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.res_card == .Row
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Row 1/10")
+    assert state.card_view_h > 0
+    assert state.card_content_h <= state.card_view_h
+    assert !app.contains("J/K scroll")
+    let _ = handle_event(mut state, key(74u32, 0u8), b"")
+    assert state.card_scroll == 0
+
+    // j j -> row 3: still exactly one row card (the slot is an enum, stacking is unrepresentable), back at the top
+    let _ = handle_event(mut state, key(106u32, 0u8), b"")
+    let _ = handle_event(mut state, key(106u32, 0u8), b"")
+    assert state.res_row == 2
+    assert state.res_card == .Row
+    assert state.card_scroll == 0
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Row 3/10")
+    let overflow = state.card_content_h - state.card_view_h
+    assert overflow > 0
+    assert app.contains("J/K scroll · 1-")
+
+    // 40-line bio: J moves one line; J x50 stops exactly at content - view; K x50 stops at 0
+    let _ = handle_event(mut state, key(74u32, 0u8), b"")
+    let _ = handle_event(mut state, key(74u32, 0u8), b"")
+    assert state.card_scroll == 2
+    let n: u64 = 0
+    while n < 50 {
+        let _ = handle_event(mut state, key(74u32, 0u8), b"")
+        n += 1
+    }
+    assert state.card_scroll == overflow
+    let n: u64 = 0
+    while n < 50 {
+        let _ = handle_event(mut state, key(75u32, 0u8), b"")
+        n += 1
+    }
+    assert state.card_scroll == 0
+
+    // k -> row 2 (short): the card fits again; PgDn cannot move it either
+    let _ = handle_event(mut state, key(107u32, 0u8), b"")
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.res_row == 1
+    assert state.card_content_h <= state.card_view_h
+    let _ = handle_event(mut state, key(terminal.KEY_PAGE_DOWN, 0u8), b"")
+    assert state.card_scroll == 0
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert !app.contains("J/K scroll")
+
+    // e closes; $ + Enter opens the cell card on the bio column; h/l change columns, j changes rows; Enter closes
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.res_card == .Off
+    let _ = handle_event(mut state, key(36u32, 0u8), b"")
+    let _ = handle_event(mut state, key(13u32, 0u8), b"")
+    assert state.res_card == .Cell
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Cell · bio (String) · r2c2")
+    let _ = handle_event(mut state, key(104u32, 0u8), b"")
+    assert state.res_col == 0
+    let _ = handle_event(mut state, key(106u32, 0u8), b"")
+    assert state.res_row == 2
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Cell · id (UInt64) · r3c1")
+    let _ = handle_event(mut state, key(13u32, 0u8), b"")
+    assert state.res_card == .Off
+}
+
+test "Results grid: J/K page like PgUp/PgDn and never open a card; e is the row card; E is free" {
+    let state = mk_state()
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(sample_result()), err: .None })
+    state.focus = .Results
+    let _ = handle_event(mut state, key(75u32, 0u8), b"") // K pages up (was: open the cell preview)
+    assert state.res_card == .Off
+    assert state.res_row == 0
+    let _ = handle_event(mut state, key(74u32, 0u8), b"") // J pages down to the last row
+    assert state.res_row == 2
+    assert state.res_card == .Off
+    let _ = handle_event(mut state, key(101u32, 0u8), b"") // e -> row card
+    assert state.res_card == .Row
+    let _ = handle_event(mut state, key(69u32, 0u8), b"") // E (was: collapse all) leaves the card alone
+    assert state.res_card == .Row
+    let _ = handle_event(mut state, key(101u32, 0u8), b"") // e again closes
+    assert state.res_card == .Off
+}

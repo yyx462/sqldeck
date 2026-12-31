@@ -144,8 +144,9 @@ sqldeck --version
   - INSERT: `Tab` schema + `@remote` autocomplete, `F5` / `Ctrl+Enter` run statement at cursor, `F6` EXPLAIN, `Ctrl+C` cancel running query
 - **Focused Pane Single-Key Shortcuts:**
   - **Schema:** `Enter` preview & immediately run `LIMIT 50` · `e` load SQL only · `i` Table Card (DDL + columns + 5 sample rows) · `/` grep tables · `y` copy `db.table` · `t` hide Schema
-  - **Results:** `h/j/k/l`, `0/^/$`, `gg/G`, `PgUp/PgDn` navigate · `Enter` / `K` Cell Preview (JSON/Array/Map) · `a` Array Drill-down · `w`/`W` expand col(s) · `e`/`E` expand row inline · `/` filter · `y` cell · `yy` row · `v`/`V` visual stats + copy
-  - **AI Output:** `j/k`/`PgUp/PgDn` scroll · `f` full-screen Text Inspector · `y` copy · `p`/`a` apply SQL · `v` EXPLAIN AI SQL · `m` model · `e` effort · `n` new · `t` hide AI
+  - **Results:** `h/j/k/l`, `0/^/$`, `gg/G` move · `J`/`K`/`PgUp/PgDn` page · `Enter` Cell Card · `e` Row Card · `a` Array Drill-down · `w`/`W` widen col(s) · `/` filter · `y` cell · `yy` row · `v`/`V` visual stats + copy
+  - **In a Card** (one at a time): `h/j/k/l` move to the neighbouring cell / row and the card follows · `J`/`K` scroll, offered only while the content overflows · `y`/`Y` copy · `Enter`/`e`/`Esc` close
+  - **AI Output:** `j/k/J/K`/`PgUp/PgDn` scroll · `f` full-screen Text Inspector · `y` copy · `p`/`a` apply SQL · `v` EXPLAIN AI SQL · `m` model · `e` effort · `n` new · `t` hide AI
 
 ---
 

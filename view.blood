@@ -606,7 +606,7 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                     mut v,
                     "res-filter",
                     mut s.res_filter,
-                    "[/] grep · Enter cell · a arr · w/e",
+                    "[/] grep · ↵ cell · e row · a arr · w col",
                     width: .Fill,
                     height: .fixed(1),
                     background: if s.res_filtering { th.raised } else { th.sunken },
@@ -678,7 +678,6 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                 while r < r_end {
                     let row_cells = vis_rows[r]
                     let is_active_row = focused && r == s.res_row
-                    let is_exp_row = s.is_row_expanded(r)
                     let is_zebra = (r % 2) == 1
                     let row_bg = if is_active_row { th.raised } else if is_zebra { th.sunken } else { th.base }
                     v.row_keyed("res-row-${r}", width: .Fill, height: .fixed(1), gap: 2, background: row_bg) { mut v =>
@@ -725,32 +724,6 @@ priv fn draw_results(mut s: AppState, mut v: tui.View<AppMsg>) {
                             }
                             v.on_click(.SelectResultCell { row: r, col: c })
                             c += 1
-                        }
-                    }
-                    if is_exp_row {
-                        v.col_keyed(
-                            "res-exp-${r}",
-                            width: .Fill,
-                            height: .Hug,
-                            border: .LeftThin,
-                            border_color: th.accent.foreground,
-                            background: th.sunken,
-                            padding: .x(1),
-                            gap: 0,
-                        ) { mut v =>
-                            v.text("▾ Row ${r + 1} expanded (e collapse)", foreground: th.accent.foreground, bold: true)
-                            let nc = res.columns.len()
-                            for c in 0..nc {
-                                let raw_val = if c < row_cells.len() { row_cells[c].clone() } else { "" }
-                                let (pretty_val, hint) = format_cell_preview(raw_val)
-                                let col_m = res.columns[c]
-                                v.text(
-                                    "${col_m.name} (${col_m.col_type} · ${hint}):",
-                                    foreground: th.title.foreground,
-                                    bold: true,
-                                )
-                                v.text(pretty_val, width: .Fill, foreground: th.text.foreground, wrap: true)
-                            }
                         }
                     }
                     r += 1
@@ -1407,32 +1380,121 @@ priv fn draw_text_inspector_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     }
 }
 
-priv fn draw_cell_preview_overlay(s: AppState, mut v: tui.View<AppMsg>) {
-    if !s.show_cell_preview {
+priv const CARD_FIELD: u8 = 0u8
+priv const CARD_VALUE: u8 = 1u8
+priv const CARD_GAP: u8 = 2u8
+
+/// Splits `text` into lines of at most `max_cols` cells with the engine's own wrapping
+/// (`ui.tokens.next_wrapped_line`), newlines included, so a card's height is exact.
+pub fn wrap_lines(text: str, max_cols: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at <= n {
+        let tl = ui.tokens.next_wrapped_line(text, max_cols, mut at)
+        lines.push(text[tl.start..tl.end].clone())
+    }
+    lines
+}
+
+priv fn push_card_field(mut lines: Vec<(str, u8)>, label: str, value: str, wrap_w: u64) {
+    if !lines.is_empty() {
+        lines.push(("", CARD_GAP))
+    }
+    for l in move wrap_lines(label, wrap_w) {
+        lines.push((move l, CARD_FIELD))
+    }
+    for l in move wrap_lines(value, wrap_w) {
+        lines.push((move l, CARD_VALUE))
+    }
+}
+
+/// The open card's title and pre-wrapped lines for the item under the cursor.
+priv fn build_card(s: AppState, wrap_w: u64) -> (str, Vec<(str, u8)>) {
+    let rows = s.visible_result_rows()
+    let ncols = s.result_col_count()
+    let r = if s.res_row < rows.len() { s.res_row } else { 0 }
+    let lines: Vec<(str, u8)> = []
+    if s.res_card == .Row {
+        let .Some(res) = s.result else { return ("Row card", lines) }
+        let title = "Row ${r + 1}/${rows.len()} · ${ncols} fields · j/k prev/next row · e/Esc close"
+        if r < rows.len() {
+            let cells = rows[r]
+            for c in 0..ncols {
+                let raw = if c < cells.len() { cells[c].clone() } else { "" }
+                let (pretty, hint) = format_cell_preview(raw)
+                let cm = res.columns[c]
+                push_card_field(mut lines, "${cm.name} (${cm.col_type} · ${hint}):", pretty, wrap_w)
+            }
+        }
+        (title, lines)
+    } else {
+        let raw = s.format_current_cell() ?? ""
+        let (pretty, hint) = format_cell_preview(raw)
+        let col_label = if s.current_col_meta() is .Some(cm) {
+            "${cm.name} (${cm.col_type})"
+        } else {
+            "col ${s.res_col + 1}"
+        }
+        let title = "Cell · ${col_label} · r${r + 1}c${s.res_col + 1} · ${hint}"
+        for l in move wrap_lines(pretty, wrap_w) {
+            lines.push((move l, CARD_VALUE))
+        }
+        (title, lines)
+    }
+}
+
+/// One detail card for one item: the cell under the cursor (`Enter`) or its whole row (`e`).
+/// Content is pre-wrapped into fixed-height lines, so the card knows its own height: the
+/// footer offers scrolling only while content overflows, and `card_scroll_by` clamps the
+/// Shift-key scroll against the same two numbers.
+priv fn draw_res_card_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
+    if s.res_card == .Off {
         return
     }
     let th = v.theme()
-    let raw = s.format_current_cell() ?? ""
-    let (pretty, hint) = format_cell_preview(raw)
-    let col_label = if s.current_col_meta() is .Some(cm) {
-        "${cm.name} (${cm.col_type})"
-    } else {
-        "col ${s.res_col + 1}"
-    }
     let mw = modal_dim(v.width(), 112u16, 6u16)
     let mh = modal_dim(v.height(), 32u16, 4u16)
-    let title = "Cell Preview · ${col_label} · r${s.res_row + 1}c${s.res_col + 1} · ${hint}"
-    tui.kit.modal(mut v, "cell-preview-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
-        v.scroll("cell-preview-scroll", width: .Fill, height: .Fill, offset_y: s.cell_preview_scroll) { mut v =>
-            v.text(pretty, width: .Fill, foreground: th.text.foreground, wrap: true)
+    // modal chrome = border 2 + title 1 + title divider 1 + body divider 1 + footer 1
+    let body_h: u64 = if mh > 6u16 { (mh - 6u16).to_u64() } else { 1 }
+    let wrap_w: u64 = if mw > 6u16 { (mw - 6u16).to_u64() } else { 20 }
+    let (title, lines) = build_card(s, wrap_w)
+    s.card_content_h = lines.len().to_u32()
+    s.card_view_h = body_h.to_u32()
+    s.card_scroll = s.card_scroll_by(0)
+    let scroll = s.card_scroll.to_u64()
+    let scrollable = s.card_content_h > s.card_view_h
+    let end = if scroll + body_h < lines.len() { scroll + body_h } else { lines.len() }
+    tui.kit.modal(mut v, "res-card-modal", title, width: .fixed(mw), height: .fixed(mh)) { mut v =>
+        v.scroll("res-card-scroll", width: .Fill, height: .Fill, offset_y: 0u32, scrollbar: false) { mut v =>
+            let i = scroll
+            while i < end {
+                let ln = lines[i]
+                if ln.1 == CARD_FIELD {
+                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.title.foreground, bold: true)
+                } else if ln.1 == CARD_GAP {
+                    v.text(" ", width: .Fill, height: .fixed(1))
+                } else {
+                    v.text(ln.0, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                }
+                i += 1
+            }
         }
         v.divider()
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-            v.text("j/k scroll · h/l prev/next col", foreground: th.quiet.foreground, dim: true)
+            if scrollable {
+                v.text("J/K scroll · ${scroll + 1}-${end}/${lines.len()}", foreground: th.ok.foreground, bold: true)
+            } else if s.res_card == .Cell {
+                v.text("h/j/k/l move", foreground: th.quiet.foreground, dim: true)
+            }
             v.spacer(.Fill, .fixed(1))
-            pill(mut v, "preview-copy-raw", "Copy Raw[y]", .CopyCell, th.ok.foreground, th.raised, true)
-            pill(mut v, "preview-copy-pretty", "Copy Pretty[Y]", .CopyCellPretty, th.quiet.foreground, th.raised, false)
-            pill(mut v, "preview-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
+            if s.res_card == .Row {
+                pill(mut v, "card-copy-row", "Copy Row[y]", .CopyRow, th.ok.foreground, th.raised, true)
+            } else {
+                pill(mut v, "card-copy-raw", "Copy Raw[y]", .CopyCell, th.ok.foreground, th.raised, true)
+                pill(mut v, "card-copy-pretty", "Copy Pretty[Y]", .CopyCellPretty, th.quiet.foreground, th.raised, false)
+            }
+            pill(mut v, "card-close", "Close", .CloseOverlay, th.accent.foreground, th.raised, true)
         }
     }
 }
@@ -1734,8 +1796,9 @@ priv fn draw_help_overlay(s: AppState, mut v: tui.View<AppMsg>) {
         v.text("  INSERT: Tab autocomplete · F5/^↵ run stmt at cursor · F6 EXPLAIN · ^C cancel", foreground: th.text.foreground)
         v.text("Focused Pane Shortcuts:", foreground: th.accent.foreground, bold: true)
         v.text("  Schema: Enter preview+run · e load only · i Card · / grep · y copy · t hide", foreground: th.text.foreground)
-        v.text("  Results: hjkl · Enter Full cell · a Array · w/e expand · y/yy copy · v/V stats", foreground: th.text.foreground)
-        v.text("  AI Out: j/k scroll · f Full · y copy · p/a apply · m model · e effort · t hide", foreground: th.text.foreground)
+        v.text("  Results: hjkl move · J/K or PgUp/PgDn page · ↵ cell card · e row card · a Array · w col · y/yy copy · v/V stats", foreground: th.text.foreground)
+        v.text("  In a card: h/j/k/l move to the item · J/K scroll (only while content overflows) · e/↵/Esc close", foreground: th.text.foreground)
+        v.text("  AI Out: j/k/J/K scroll · f Full · y copy · p/a apply · m model · e effort · t hide", foreground: th.text.foreground)
         v.text("Cross-connection SQL (zero-credential; creds injected on run):", foreground: th.warn.foreground, bold: true)
         v.text("  @mysql-app.app.users · @ch-analytics.default.events · mysql(@mysql-app,'app','users')", foreground: th.text.foreground)
         v.row(width: .Fill, height: .fixed(1), justify: .End) { mut v =>
@@ -1932,7 +1995,7 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
         draw_recent_picker_overlay(mut s, mut v)
         draw_db_picker_overlay(mut s, mut v)
         draw_text_inspector_overlay(s, mut v)
-        draw_cell_preview_overlay(s, mut v)
+        draw_res_card_overlay(mut s, mut v)
         draw_array_drill_overlay(s, mut v)
         draw_table_card_overlay(s, mut v)
         draw_explain_overlay(s, mut v)

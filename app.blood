@@ -54,6 +54,15 @@ pub enum ResultVisual {
     Line,
 }
 
+/// The single detail-card slot over the results grid: one item at a time, never stacked.
+/// `.Cell` shows the cell under the cursor (`Enter`), `.Row` its whole row (`e`).
+@derive(std.Eq, std.Show, Copy)
+pub enum ResCard {
+    Off,
+    Cell,
+    Row,
+}
+
 @derive(std.Eq)
 pub enum WorkerReq {
     // DB worker lane
@@ -130,6 +139,7 @@ pub enum AppMsg {
     ApplyAiSql,
     OpenArrayDrill,
     OpenCellPreview,
+    OpenRowCard,
     CopyCell,
     CopyCellPretty,
     CopyRow,
@@ -258,11 +268,12 @@ pub struct AppState {
     pub res_anchor_col: u64,
     pub res_pending_y: bool,
     pub res_pending_g: bool,
-    pub show_cell_preview: bool,
-    pub cell_preview_scroll: u32,
+    pub res_card: ResCard,
+    pub card_scroll: u32,
+    pub card_content_h: u32,
+    pub card_view_h: u32,
     pub res_expanded_cols: Vec<u64>,
     pub res_expand_all_cols: bool,
-    pub res_expanded_rows: Vec<u64>,
     pub last_error: str,
     pub query_running: bool,
     pub query_seq: u64,
@@ -588,11 +599,12 @@ pub fn AppState.new_with_storage(
         res_anchor_col: 0,
         res_pending_y: false,
         res_pending_g: false,
-        show_cell_preview: false,
-        cell_preview_scroll: 0,
+        res_card: .Off,
+        card_scroll: 0,
+        card_content_h: 0,
+        card_view_h: 0,
         res_expanded_cols: [],
         res_expand_all_cols: false,
-        res_expanded_rows: [],
         last_error: "",
         query_running: false,
         query_seq: 0,
@@ -1106,10 +1118,6 @@ pub fn AppState.is_col_expanded(s: AppState, col: u64) -> bool {
     s.res_expanded_cols.contains(col)
 }
 
-pub fn AppState.is_row_expanded(s: AppState, row: u64) -> bool {
-    s.res_expanded_rows.contains(row)
-}
-
 priv fn toggle_u64_set(mut xs: Vec<u64>, val: u64) -> bool {
     let i: u64 = 0
     while i < xs.len() {
@@ -1127,6 +1135,29 @@ priv fn toggle_u64_set(mut xs: Vec<u64>, val: u64) -> bool {
     }
     xs.push(val)
     true
+}
+
+/// The one card slot: opening either card closes every other modal first, so two cards
+/// can never stack. Scroll restarts at the top of the new item.
+priv fn open_res_card(mut s: AppState, kind: ResCard) {
+    close_all_modals(mut s)
+    s.res_card = kind
+    s.card_scroll = 0
+}
+
+/// Scrolls the open card by `delta` lines inside `[0, content - view]`. Both heights come
+/// from the last draw, so a card whose content fits never moves and the bottom is a hard
+/// stop. Lowercase keys move the cursor; this is the Shift-key (move the view) path.
+pub fn AppState.card_scroll_by(s: AppState, delta: i32) -> u32 {
+    let max_scroll = if s.card_content_h > s.card_view_h { (s.card_content_h - s.card_view_h).to_i64() } else { 0i64 }
+    let cur = s.card_scroll.to_i64() + delta.to_i64()
+    if cur < 0 {
+        0u32
+    } else if cur > max_scroll {
+        max_scroll.to_u32()
+    } else {
+        cur.to_u32()
+    }
 }
 
 pub fn AppState.current_col_meta(s: AppState) -> Option<ColumnMeta> {
@@ -1407,7 +1438,8 @@ priv fn close_all_modals(mut s: AppState) {
     s.show_remotes_picker = false
     s.show_ai_model_picker = false
     s.show_ai_effort_picker = false
-    s.show_cell_preview = false
+    s.res_card = .Off
+    s.card_scroll = 0
     s.show_table_card = false
     s.show_explain = false
     s.show_history = false
@@ -1686,7 +1718,6 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             s.res_filtering = false
             s.res_row = 0
             s.res_row_offset = 0
-            s.res_expanded_rows.clear()
             clamp_result_cursor(mut s)
             .Redraw
         },
@@ -2037,11 +2068,17 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
         },
         .OpenCellPreview => {
             if s.format_current_cell().is_some() {
-                close_all_modals(mut s)
-                s.show_cell_preview = true
-                s.cell_preview_scroll = 0
+                open_res_card(mut s, .Cell)
             } else {
                 set_toast(mut s, "No active result cell to expand", true)
+            }
+            .Redraw
+        },
+        .OpenRowCard => {
+            if s.result_col_count() > 0 && !s.visible_result_rows().is_empty() {
+                open_res_card(mut s, .Row)
+            } else {
+                set_toast(mut s, "No result row to expand", true)
             }
             .Redraw
         },
@@ -2413,11 +2450,10 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 s.res_visual = .Off
                 s.res_pending_y = false
                 s.res_pending_g = false
-                s.show_cell_preview = false
-                s.cell_preview_scroll = 0
+                s.res_card = .Off
+                s.card_scroll = 0
                 s.res_expanded_cols.clear()
                 s.res_expand_all_cols = false
-                s.res_expanded_rows.clear()
                 s.last_error = ""
                 set_toast(mut s, summary, false)
             }
@@ -2614,10 +2650,8 @@ priv fn handle_results_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
             s.res_col = ncols - 1
             clamp_result_cursor(mut s)
             return .Redraw
-        } else if code == terminal.KEY_ENTER || code == 75u32 { // Enter / K -> Cell Preview
-            s.show_cell_preview = true
-            s.cell_preview_scroll = 0
-            return .Redraw
+        } else if code == terminal.KEY_ENTER { // Enter -> cell card
+            return update(mut s, .OpenCellPreview)
         } else if code == 97u32 { // a -> ClickHouse Array Drill-down
             return update(mut s, .OpenArrayDrill)
         } else if code == 119u32 { // w -> expand col
@@ -2630,15 +2664,8 @@ priv fn handle_results_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
             let lbl = if s.res_expand_all_cols { "Expanded all columns" } else { "Reset column widths" }
             set_toast(mut s, lbl, false)
             return .Redraw
-        } else if code == 101u32 { // e -> expand row inline
-            let on = toggle_u64_set(mut s.res_expanded_rows, s.res_row)
-            let lbl = if on { "Expanded row ${s.res_row + 1}" } else { "Collapsed row ${s.res_row + 1}" }
-            set_toast(mut s, lbl, false)
-            return .Redraw
-        } else if code == 69u32 { // E -> collapse all rows
-            s.res_expanded_rows.clear()
-            set_toast(mut s, "Collapsed all rows", false)
-            return .Redraw
+        } else if code == 101u32 { // e -> row card (one slot, press e again to close)
+            return update(mut s, .OpenRowCard)
         } else if code == 103u32 { // g
             s.res_pending_g = true
             return .Redraw
@@ -2646,12 +2673,12 @@ priv fn handle_results_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
             s.res_row = nrows - 1
             clamp_result_cursor(mut s)
             return .Redraw
-        } else if code == terminal.KEY_PAGE_DOWN {
+        } else if code == terminal.KEY_PAGE_DOWN || code == 74u32 { // PgDn / J -> page down
             let next = s.res_row + RES_VIEW_ROWS
             s.res_row = if next < nrows { next } else { nrows - 1 }
             clamp_result_cursor(mut s)
             return .Redraw
-        } else if code == terminal.KEY_PAGE_UP {
+        } else if code == terminal.KEY_PAGE_UP || code == 75u32 { // PgUp / K -> page up
             s.res_row = if s.res_row > RES_VIEW_ROWS { s.res_row - RES_VIEW_ROWS } else { 0 }
             clamp_result_cursor(mut s)
             return .Redraw
@@ -2844,11 +2871,11 @@ priv fn handle_text_inspector_key(mut s: AppState, code: u32, mods: u8) -> tui.A
         s.show_text_inspector = false
         return .Redraw
     }
-    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+    if code == terminal.KEY_DOWN || (!has_ctrl && (code == 106u32 || code == 74u32)) { // j / J scroll
         s.inspector_scroll += 2u32
         return .Redraw
     }
-    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+    if code == terminal.KEY_UP || (!has_ctrl && (code == 107u32 || code == 75u32)) { // k / K
         s.inspector_scroll = if s.inspector_scroll >= 2u32 { s.inspector_scroll - 2u32 } else { 0u32 }
         return .Redraw
     }
@@ -2870,56 +2897,104 @@ priv fn handle_text_inspector_key(mut s: AppState, code: u32, mods: u8) -> tui.A
     .None
 }
 
-priv fn handle_cell_preview_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+/// Keys inside an open card. Lowercase h/j/k/l (and arrows) move the grid cursor and the
+/// card re-renders for the new item: j/k change rows in both cards, h/l change columns in
+/// the cell card only (a row card is the whole row). Shift J/K (and PgDn/PgUp) scroll the
+/// card, clamped by `card_scroll_by`, so a card that fits never moves.
+priv fn handle_card_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
     let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
-    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || (!has_ctrl && code == 113u32) {
-        s.show_cell_preview = false
+    let plain = !has_ctrl
+    if code == terminal.KEY_ESCAPE || (plain && code == 113u32) {
+        s.res_card = .Off
         return .Redraw
     }
-    if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
-        s.cell_preview_scroll += 2u32
+    if code == terminal.KEY_ENTER && s.res_card == .Cell {
+        s.res_card = .Off
         return .Redraw
     }
-    if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
-        s.cell_preview_scroll = if s.cell_preview_scroll >= 2u32 { s.cell_preview_scroll - 2u32 } else { 0u32 }
+    if plain && code == 101u32 && s.res_card == .Row { // e toggles the row card
+        s.res_card = .Off
         return .Redraw
     }
-    if code == terminal.KEY_PAGE_DOWN {
-        s.cell_preview_scroll += 10u32
+    if plain && (code == 121u32 || code == 89u32) { // y / Y
+        if s.res_card == .Row {
+            return update(mut s, .CopyRow)
+        }
+        if s.format_current_cell() is .Some(raw) {
+            if code == 121u32 {
+                s.pending_reqs.push(.CopyText { text: raw, label: "raw cell" })
+            } else {
+                let (pretty, _) = format_cell_preview(raw)
+                s.pending_reqs.push(.CopyText { text: pretty, label: "pretty cell" })
+            }
+        }
         return .Redraw
     }
-    if code == terminal.KEY_PAGE_UP {
-        s.cell_preview_scroll = if s.cell_preview_scroll >= 10u32 { s.cell_preview_scroll - 10u32 } else { 0u32 }
+    if s.res_pending_g {
+        s.res_pending_g = false
+        if plain && code == 103u32 { // gg -> first row
+            s.res_row = 0
+            s.card_scroll = 0
+            clamp_result_cursor(mut s)
+        }
         return .Redraw
     }
+    if code == terminal.KEY_PAGE_DOWN || (plain && code == 74u32) { // J / PgDn -> scroll the card
+        let step: i32 = if code == terminal.KEY_PAGE_DOWN { s.card_view_h.to_i32() - 1 } else { 1 }
+        s.card_scroll = s.card_scroll_by(step)
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP || (plain && code == 75u32) { // K / PgUp
+        let step: i32 = if code == terminal.KEY_PAGE_UP { s.card_view_h.to_i32() - 1 } else { 1 }
+        s.card_scroll = s.card_scroll_by(-step)
+        return .Redraw
+    }
+    let nrows = s.visible_result_rows().len()
     let ncols = s.result_col_count()
-    if !has_ctrl && (code == 104u32 || code == terminal.KEY_LEFT) {
-        if s.res_col > 0 {
-            s.res_col -= 1
-            s.cell_preview_scroll = 0
+    if code == terminal.KEY_DOWN || (plain && code == 106u32) { // j -> next row
+        if s.res_row + 1 < nrows {
+            s.res_row += 1
+            s.card_scroll = 0
+        }
+        clamp_result_cursor(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || (plain && code == 107u32) { // k -> previous row
+        if s.res_row > 0 {
+            s.res_row -= 1
+            s.card_scroll = 0
+        }
+        clamp_result_cursor(mut s)
+        return .Redraw
+    }
+    if s.res_card == .Cell {
+        if code == terminal.KEY_LEFT || (plain && code == 104u32) { // h -> previous column
+            if s.res_col > 0 {
+                s.res_col -= 1
+                s.card_scroll = 0
+            }
             clamp_result_cursor(mut s)
+            return .Redraw
         }
-        return .Redraw
-    }
-    if !has_ctrl && (code == 108u32 || code == terminal.KEY_RIGHT) {
-        if s.res_col + 1 < ncols {
-            s.res_col += 1
-            s.cell_preview_scroll = 0
+        if code == terminal.KEY_RIGHT || (plain && code == 108u32) { // l -> next column
+            if s.res_col + 1 < ncols {
+                s.res_col += 1
+                s.card_scroll = 0
+            }
             clamp_result_cursor(mut s)
+            return .Redraw
         }
+    }
+    if plain && code == 103u32 { // g -> wait for the second g
+        s.res_pending_g = true
         return .Redraw
     }
-    if !has_ctrl && code == 121u32 {
-        if s.format_current_cell() is .Some(raw) {
-            s.pending_reqs.push(.CopyText { text: raw, label: "raw cell" })
+    if plain && code == 71u32 { // G -> last row
+        if nrows > 0 {
+            s.res_row = nrows - 1
+            s.card_scroll = 0
         }
-        return .Redraw
-    }
-    if !has_ctrl && code == 89u32 {
-        if s.format_current_cell() is .Some(raw) {
-            let (pretty, _) = format_cell_preview(raw)
-            s.pending_reqs.push(.CopyText { text: pretty, label: "pretty cell" })
-        }
+        clamp_result_cursor(mut s)
         return .Redraw
     }
     .None
@@ -3332,8 +3407,8 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             if s.show_target_picker {
                 return handle_target_picker_key(mut s, code, mods, kind)
             }
-            if s.show_cell_preview {
-                return handle_cell_preview_key(mut s, code, mods)
+            if s.res_card != .Off {
+                return handle_card_key(mut s, code, mods)
             }
             if s.show_array_drill {
                 return handle_array_drill_key(mut s, code, mods)
@@ -3631,9 +3706,9 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             } else if s.focus == .AiOutput {
                 if !has_ctrl && !has_alt && code == 116u32 { // 't' hides AI!
                     return update(mut s, .ToggleAi)
-                } else if code == terminal.KEY_DOWN || (!has_ctrl && code == 106u32) {
+                } else if code == terminal.KEY_DOWN || (!has_ctrl && (code == 106u32 || code == 74u32)) { // j / J scroll
                     return update(mut s, .ScrollAi { delta: 2 })
-                } else if code == terminal.KEY_UP || (!has_ctrl && code == 107u32) {
+                } else if code == terminal.KEY_UP || (!has_ctrl && (code == 107u32 || code == 75u32)) { // k / K
                     return update(mut s, .ScrollAi { delta: -2 })
                 } else if code == terminal.KEY_PAGE_DOWN {
                     return update(mut s, .ScrollAi { delta: 12 })
