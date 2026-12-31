@@ -33,6 +33,16 @@ priv fn pill(
     v.on_click(move msg)
 }
 
+/// A leader-key tag that is still a click target: same look as `pill` without its
+/// horizontal padding, so several fit in the header row.
+priv fn tag_pill(mut v: tui.View<AppMsg>, key: str, label: str, move msg: AppMsg, fg: tui.Color, bold: bool) {
+    let th = v.theme()
+    v.box_keyed(key, background: th.raised, hover_background: th.selected, padding: tui.Insets.zero(), height: .fixed(1)) { mut v =>
+        v.text(label, foreground: fg, bold: bold)
+    }
+    v.on_click(move msg)
+}
+
 priv fn key_tag(mut v: tui.View<AppMsg>, tag: str) {
     let th = v.theme()
     v.text("[${tag}]", foreground: th.faint.foreground, dim: true)
@@ -266,10 +276,9 @@ priv fn draw_vim_input(
 priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
     let th = v.theme()
     let n = s.connections.len()
-    let compact_hdr = v.width() < 142u16 && n > 3
+    let compact_hdr = v.width() < 128u16 || (v.width() < 142u16 && n > 3)
     v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
         v.text("SQLDECK", foreground: th.accent.foreground, bold: true)
-        key_tag(mut v, "c")
         if n == 0 {
             v.text("(no connections — run: sqldeck --init)", foreground: th.warn.foreground)
         } else {
@@ -289,11 +298,18 @@ priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
             }
         }
         v.spacer(.Fill, .fixed(1))
+        // pane tags: the leader key that takes you to each pane, visible even when the pane is
+        // hidden; the focused pane's tag lights up. No padding — four tags must share one gap.
+        tag_pill(mut v, "goto-schema", "Sch[s]", .GotoPane { pane: .Schema }, if s.focus == .Schema { th.accent.foreground } else { th.quiet.foreground }, s.focus == .Schema)
+        tag_pill(mut v, "goto-editor", "Ed[e]", .GotoPane { pane: .Editor }, if s.focus == .Editor { th.accent.foreground } else { th.quiet.foreground }, s.focus == .Editor)
+        tag_pill(mut v, "goto-results", "Res[r]", .GotoPane { pane: .Results }, if s.focus == .Results { th.accent.foreground } else { th.quiet.foreground }, s.focus == .Results)
+        let ai_focused = s.focus == .AiInput || s.focus == .AiOutput
+        tag_pill(mut v, "goto-ai", "Ask[a]", .GotoPane { pane: .AiInput }, if ai_focused { th.accent.foreground } else { th.quiet.foreground }, ai_focused)
         if s.zoom_pane.is_some() {
             pill(mut v, "btn-zoom", if compact_hdr { "ZOOM" } else { "ZOOM[z]" }, .ToggleZoom, th.warn.foreground, th.raised, true)
         }
         pill(mut v, "btn-remotes", if compact_hdr { "@Rem" } else { "@Rem[@]" }, .OpenRemotesPicker, th.warn.foreground, th.raised, false)
-        pill(mut v, "btn-recent", if compact_hdr { "DB[c]" } else { "Conn/DB[c]" }, .OpenTargetPicker, th.accent.foreground, th.raised, false)
+        pill(mut v, "btn-recent", if v.width() < 150u16 { "DB[c]" } else { "Conn/DB[c]" }, .OpenTargetPicker, th.accent.foreground, th.raised, false)
         pill(mut v, "btn-hist", if compact_hdr { "Hist" } else { "Hist[h]" }, .OpenHistory, th.quiet.foreground, th.raised, false)
         let ro_label = if compact_hdr {
             if s.readonly { "RO" } else { "RW" }
@@ -304,7 +320,8 @@ priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
         pill(mut v, "btn-ro", ro_label, .ToggleReadonly, ro_fg, th.raised, true)
         let m_lbl = "AI:${s.ai_model_badge()}"
         pill(mut v, "btn-model", m_lbl, .OpenAiModelPicker, th.accent.foreground, th.raised, false)
-        if !compact_hdr {
+        // the effort pill is the first to go when the row gets tight (narrow or zoomed)
+        if !compact_hdr && s.zoom_pane.is_none() {
             pill(mut v, "btn-effort", "Eff:${s.ai_effort_label()}", .OpenAiEffortPicker, th.quiet.foreground, th.raised, false)
         }
         pill(mut v, "btn-theme", s.theme_label(), .ToggleTheme, th.quiet.foreground, th.raised, false)
