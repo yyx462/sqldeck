@@ -2669,8 +2669,8 @@ priv fn handle_leader_key(mut s: AppState, code: u32) -> tui.Action {
         .Off => .None,
         .Root => {
             s.leader = .Off
-            if code == 114u32 { // r -> Run SQL statement at cursor
-                update(mut s, .RunQuery)
+            if code == 114u32 { // r -> Focus Results pane
+                update(mut s, .FocusPane { pane: .Results, insert: false })
             } else if code == 120u32 { // x -> EXPLAIN SQL statement at cursor
                 update(mut s, .ExplainEditorSql)
             } else if code == 99u32 { // c -> Unified Conn + DB fuzzy picker
