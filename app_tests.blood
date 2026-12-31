@@ -899,6 +899,75 @@ test "Editor completion pops up while typing: Tab accepts, arrows pick, Enter st
     assert state.editor.text() == "SELECT"
 }
 
+priv fn mouse(kind: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }
+}
+
+test "Mouse wheel scrolls the pane under the pointer and never moves focus; an open card takes the wheel anywhere" {
+    let cols: Vec<ColumnMeta> = []
+    let names = ["id", "name", "email", "country", "created_at", "bio", "status", "amount"]
+    for n in names {
+        cols.push(ColumnMeta { name: n.clone(), col_type: "String" })
+    }
+    let rows: Vec<Vec<str>> = []
+    let i: u64 = 1
+    while i <= 30 {
+        rows.push(["${i}", "user${i}", "user${i}@example.com", "SG", "2026-12-11", "short bio ${i}", "active", "${i}.50"])
+        i += 1
+    }
+    let state = mk_state()
+    let res = QueryResult { columns: cols, rows, elapsed_ms: 1, rows_read: 30, summary: "30 rows (1 ms)" }
+    let _ = update(mut state, .QueryDone { sql: "SELECT 1", result: .Some(res), err: .None })
+    let app = tui.TestApp.new<AppMsg>(136u16, 40u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.term_w == 136u16
+    assert state.term_h == 40u16
+    state.focus = .Editor
+    // 136x40 with schema (33) and AI (44): results is x 33..92, y 12..39
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 60, 20), b"")
+    assert state.res_row == 3
+    assert state.res_row_offset == 0
+    assert state.focus == .Editor
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 60, 20), b"")
+    assert state.res_row == 0
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 60, 20), b"")
+    assert state.res_row == 0 // floored at the first row
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_LEFT, 60, 20), b"")
+    assert state.res_col == 0
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_RIGHT, 60, 20), b"")
+    assert state.res_col == 1
+    // AI output pane: x 92..136
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 110, 20), b"")
+    assert state.ai_scroll == 2
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 110, 20), b"")
+    assert state.ai_scroll == 0
+    // schema pane: x 0..33
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 10, 20), b"")
+    assert state.schema_scroll == 1
+    // chrome (header) falls back to the focused pane
+    state.focus = .Results
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 60, 0), b"")
+    assert state.res_row == 3
+    // editor pane (y 1..12): free scroll stays put until the next key
+    state.editor.set_text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10")
+    state.focus = .Editor
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_UP, 60, 5), b"")
+    assert state.editor_free_scroll
+    let top = state.editor_scroll_y
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.editor_scroll_y == top
+    let _ = handle_event(mut state, key(107u32, 0u8), b"")
+    assert !state.editor_free_scroll
+    // an open card takes the wheel anywhere, and a card that fits never moves
+    state.focus = .Results
+    let _ = handle_event(mut state, key(101u32, 0u8), b"")
+    assert state.res_card == .Row
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_SCROLL_DOWN, 10, 20), b"")
+    assert state.res_card == .Row
+    assert state.card_scroll == 0
+}
+
 test "Rulers: count_lines counts display rows; editor and results paint a ruler only while they overflow" {
     assert count_lines("") == 1
     assert count_lines("a\nb\nc") == 3

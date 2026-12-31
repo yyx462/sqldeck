@@ -144,6 +144,7 @@ sqldeck --version
 - **Editor & AI Prompt** (Vim NORMAL / INSERT; `Esc` stays in pane):
   - NORMAL: `i/a/o/O/I/A`, `h/j/k/l`, `w/W/e/E/b/B/ge`, `0/^/$`, `gg/G`, `f/F/t/T/;/,`, `%`, `d/c/y` + motions & text objects (`dw`/`de`/`cw`/`ciw`/`ci'`/`di(`/`dd`/`yy`), `D/C/S/s/x/X/r/J`, `p/P`, `u`/`Ctrl+R`, `gt`/`gT` tabs
   - INSERT: schema-aware completion pops up as you type (`Tab` accept · `↑`/`↓` pick · `Esc` close; `table.` lists its columns), `F5` / `Ctrl+Enter` run statement at cursor, `F6` EXPLAIN, `Ctrl+C` cancel running query
+- **Mouse:** wheel / trackpad scrolls whatever is under the pointer — results rows (swipe left/right for columns), editor, schema, AI output, and an open card or inspector from anywhere — without moving keyboard focus; clicking a cell or pill still works
 - **Focused Pane Single-Key Shortcuts:**
   - **Schema:** `Enter` preview & immediately run `LIMIT 50` · `e` load SQL only · `i` Table Card (DDL + columns + 5 sample rows) · `/` grep tables · `y` copy `db.table` · `t` hide Schema
   - **Results:** `h/j/k/l`, `0/^/$`, `gg/G` move · `J`/`K`/`PgUp/PgDn` page · `Enter` Cell Card · `e` Row Card · `a` Array Drill-down · `w`/`W` widen col(s) · `/` filter · `y` cell · `yy` row · `v`/`V` visual stats + copy

@@ -171,6 +171,7 @@ priv fn draw_vim_input(
     focused: bool,
     is_insert: bool,
     highlight_sql: bool,
+    free_scroll: bool,
     placeholder: str,
     height: tui.Sizing,
     border: tui.Border,
@@ -218,8 +219,15 @@ priv fn draw_vim_input(
         // one column goes to the ruler, so wrap one column narrower than the box
         let wrapped = soft_wrap_display(raw, caret, view_w - 1u16, focused, base_toks)
         scroll_x = 0u32
-        if focused {
+        if focused && !free_scroll {
             scroll_y = sync_viewport_axis(wrapped.cursor_row.to_u64(), scroll_y, view_h)
+        } else if free_scroll {
+            // the wheel moved the viewport away from the caret; keep it inside the text
+            let rows = count_lines(wrapped.display)
+            let max_top = if rows > view_h.to_u64() { (rows - view_h.to_u64()).to_u32() } else { 0u32 }
+            if scroll_y > max_top {
+                scroll_y = max_top
+            }
         }
         v.row(width: .Fill, height: height, gap: 0) { mut v =>
             v.input_box(
@@ -257,7 +265,7 @@ priv fn draw_vim_input(
     }
 
     // No-wrap mode: dynamic horizontal + vertical viewport scrolling following cursor.
-    if focused {
+    if focused && !free_scroll {
         let (ls, le) = vim_line_bounds(raw, caret)
         let line_len = le - ls
         if line_len < (view_w - 1u16).to_u64() {
@@ -266,6 +274,12 @@ priv fn draw_vim_input(
             scroll_x = sync_viewport_axis(ccol, scroll_x, view_w - 1u16)
         }
         scroll_y = sync_viewport_axis(crow, scroll_y, view_h)
+    } else if free_scroll {
+        let rows = count_lines(raw)
+        let max_top = if rows > view_h.to_u64() { (rows - view_h.to_u64()).to_u32() } else { 0u32 }
+        if scroll_y > max_top {
+            scroll_y = max_top
+        }
     }
 
     if !focused {
@@ -617,6 +631,7 @@ priv fn draw_editor(mut s: AppState, mut v: tui.View<AppMsg>, full_height: bool)
             focused,
             s.editor_insert,
             true,
+            s.editor_free_scroll,
             "Press i to edit (completion pops up as you type) · F5 run · Space leader",
             .Fill,
             .None,
@@ -986,6 +1001,7 @@ priv fn draw_ai(mut s: AppState, mut v: tui.View<AppMsg>, full_width: bool) {
             true,
             in_focused,
             s.ai_insert,
+            false,
             false,
             "Ask AI (i edit, Esc normal, ^↵ send)",
             .fixed(5),
@@ -2083,6 +2099,9 @@ priv fn draw_body(mut s: AppState, mut v: tui.View<AppMsg>) {
         draw_boot_view(s, mut v)
         return
     }
+    // the geometry every pane is laid out with, for hit-testing (mouse wheel → `pane_at`)
+    s.term_w = v.width()
+    s.term_h = v.height()
     v.col_keyed("root", width: .Fill, height: .Fill, background: th.base, gap: 0) { mut v =>
         draw_header(s, mut v)
         if s.zoom_pane is .Some(zp) {
