@@ -260,6 +260,8 @@ pub struct AppState {
     pub editor_free_scroll: bool,
     pub drag: u8,
     pub schema_list_h: u32,
+    pub schema_free_scroll: bool,
+    pub ruler_hot: u8,
     pub schema_content_h: u32,
     pub ai_out_h: u32,
     pub ai_out_y: u32,
@@ -604,6 +606,8 @@ pub fn AppState.new_with_storage(
         editor_free_scroll: false,
         drag: DRAG_NONE,
         schema_list_h: 0,
+        schema_free_scroll: false,
+        ruler_hot: 0,
         schema_content_h: 0,
         ai_out_h: 0,
         ai_out_y: 0,
@@ -1266,10 +1270,12 @@ pub fn hit_ruler(g: RulerGeom, col: u32, row: u32, vertical: bool) -> bool {
     if g.len == 0 {
         return false
     }
+    // two cells wide: the bar itself and the content cell next to it (the other side is the
+    // pane border) — a 1-cell target is too thin to hit reliably
     if vertical {
-        col == g.x.to_u32() && row >= g.y.to_u32() && row < g.y.to_u32() + g.len.to_u32()
+        (col == g.x.to_u32() || col + 1 == g.x.to_u32()) && row >= g.y.to_u32() && row < g.y.to_u32() + g.len.to_u32()
     } else {
-        row == g.y.to_u32() && col >= g.x.to_u32() && col < g.x.to_u32() + g.len.to_u32()
+        (row == g.y.to_u32() || row + 1 == g.y.to_u32()) && col >= g.x.to_u32() && col < g.x.to_u32() + g.len.to_u32()
     }
 }
 
@@ -1459,6 +1465,7 @@ priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
         return .Redraw
     }
     if s.drag == DRAG_SCHEMA && g.schema.len > 0 {
+        s.schema_free_scroll = true
         s.schema_scroll = thumb_offset(g.schema, row.to_i64() - g.schema.y.to_i64())
         return .Redraw
     }
@@ -2701,6 +2708,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             .Redraw
         },
         .ScrollSchema { delta } => {
+            s.schema_free_scroll = true
             s.schema_scroll = clamp_scroll(s.schema_scroll, delta, s.schema_content_h, s.schema_list_h)
             .Redraw
         },
@@ -2717,6 +2725,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             // a click on a table selects it and focuses Schema; Enter (or the preview SQL) still runs it
             s.focus = .Schema
             s.schema_filtering = false
+            s.schema_free_scroll = false
             s.selected_table = idx
             .Redraw
         },
@@ -4065,6 +4074,7 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action
             if s.focus == .Results {
                 return handle_results_key(mut s, code, mods)
             } else if s.focus == .Schema {
+                s.schema_free_scroll = false
                 if !has_ctrl && !has_alt && code == 116u32 { // 't' hides Schema!
                     return update(mut s, .ToggleSchema)
                 }

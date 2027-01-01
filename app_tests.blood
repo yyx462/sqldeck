@@ -1262,3 +1262,59 @@ test "Mouse in modals: the backdrop and the Close pill close every picker, array
     assert app.click(40, 12) is .Some(_) // the second item row
     assert app.click(10, 20) is .Some(_) // backdrop
 }
+
+test "Rulers: a hover or a press on the cell beside the bar grabs it; a huge schema list drags to its real end and never renders blank, then follows the selection again" {
+    let (state, app) = ruler_fixture()
+    // hovering the results bar lights it (the pointer is placed by a routed press)
+    let g = ruler_geoms(state)
+    let _ = app.click(g.res_v.x, g.res_v.y)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.ruler_hot == DRAG_RES_ROWS
+    // a press on the content cell beside the bar is a grab too
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, g.res_v.x.to_u32() - 1, g.res_v.y.to_u32()), b"")
+    assert state.drag == DRAG_RES_ROWS
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, g.res_v.x.to_u32(), g.res_v.y.to_u32()), b"")
+
+    // 200 tables: the list lays out a window, which must contain whatever the bar shows
+    let tbls: Vec<TableInfo> = []
+    let i: u64 = 1
+    while i <= 200 {
+        tbls.push(TableInfo { database: "default", name: "table_${i}", engine: "MergeTree", total_rows: i })
+        i += 1
+    }
+    let _ = update(mut state, .SchemaLoaded { dbs: ["default"], tables: tbls, cols: [], err: .None })
+    state.focus = .Schema
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    let g2 = ruler_geoms(state)
+    assert g2.schema.len > 0u16
+    let sx = g2.schema.x.to_u32()
+    let bottom = g2.schema.y.to_u32() + g2.schema.len.to_u32() - 1
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, sx, bottom), b"")
+    assert state.drag == DRAG_SCHEMA
+    assert state.schema_free_scroll
+    assert state.schema_scroll == 200 - state.schema_list_h
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("table_200") // the last table is on screen, not blank space
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, sx, g2.schema.y.to_u32() + 3), b"")
+    assert state.schema_scroll < 200 - state.schema_list_h
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, sx, bottom + 30), b"") // far past the end
+    assert state.schema_scroll == 200 - state.schema_list_h // clamped: never below the last table
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, sx, bottom), b"")
+    // the next key drops free scroll and the window follows the selection (still table 1)
+    let _ = handle_event(mut state, key(106u32, 0u8), b"") // j → table 2
+    assert !state.schema_free_scroll
+    assert state.selected_table == 1
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.schema_scroll == 1 // the selection is the top row: the window came back from 174 to it
+    assert app.contains("table_2 ")
+    // the selection can walk past the viewport and the list follows it
+    let n: u64 = 0
+    while n < 40 {
+        let _ = handle_event(mut state, key(106u32, 0u8), b"")
+        n += 1
+    }
+    assert state.selected_table == 41
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert state.schema_scroll == 42 - state.schema_list_h.to_u64()
+    assert app.contains("table_42")
+}
