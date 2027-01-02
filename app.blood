@@ -2434,14 +2434,26 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             .Redraw
         },
         .ArrayDrillGenerate => {
+            // ClickHouse expands arrays with ARRAY JOIN; SQLite has json_each for JSON arrays
+            // (the SQLite branch lands with PR #11 — same body, kept here so the merge is a no-op)
             let base_sql = s.editor.text().trim()
-            let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+            let is_sqlite = s.current_conn_dialect() == "SQLite"
+            let next_sql = if is_sqlite {
+                let sub = base_sql.clone()
+                while sub.ends_with(";") {
+                    sub = sub[0..(sub.len() - 1)].trim()
+                }
+                "SELECT je.value AS elem, COUNT(*) AS cnt\nFROM (\n${sub}\n) AS _src, json_each(_src.${s.array_col_name}) AS je\nGROUP BY je.value\nORDER BY cnt DESC\nLIMIT 50"
+            } else {
+                "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+            }
+            let toast_lbl = if is_sqlite { "json_each" } else { "ARRAY JOIN" }
             s.editor.set_text(move next_sql)
             sync_active_tab(mut s)
             s.show_array_drill = false
             s.focus = .Editor
             s.editor_insert = false
-            set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
+            set_toast(mut s, "Generated ${toast_lbl} query for ${s.array_col_name}", false)
             .Redraw
         },
         .OpenArrayDrill => {
