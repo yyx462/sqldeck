@@ -523,6 +523,8 @@ priv fn draw_header(s: AppState, mut v: tui.View<AppMsg>) {
                     th.accent.foreground
                 } else if conn.kind == "mysql" {
                     th.ok.foreground
+                } else if conn.kind == "sqlite" {
+                    th.link.foreground
                 } else {
                     th.quiet.foreground
                 }
@@ -1539,6 +1541,8 @@ priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                     th.accent.foreground
                 } else if c.kind == "mysql" {
                     th.ok.foreground
+                } else if c.kind == "sqlite" {
+                    th.link.foreground
                 } else {
                     th.quiet.foreground
                 }
@@ -1588,7 +1592,18 @@ priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 } else {
                     ""
                 }
-                let kind_tag = if it.kind == "mysql" { "MySQL" } else { "CH   " }
+                let kind_tag = if it.kind == "mysql" {
+                    "MySQL "
+                } else if it.kind == "sqlite" {
+                    "SQLite"
+                } else {
+                    "CH    "
+                }
+                let kind_fg = if it.kind == "mysql" {
+                    th.ok.foreground
+                } else {
+                    th.link.foreground
+                }
                 v.row_keyed(
                     "tp-row-${i}",
                     width: .Fill,
@@ -1599,9 +1614,9 @@ priv fn draw_target_picker_overlay(mut s: AppState, mut v: tui.View<AppMsg>) {
                 ) { mut v =>
                     v.text(
                         "${prefix}${kind_tag}",
-                        width: .fixed(8),
+                        width: .fixed(9),
                         height: .fixed(1),
-                        foreground: if it.kind == "mysql" { th.ok.foreground } else { th.link.foreground },
+                        foreground: kind_fg,
                         bold: sel,
                     )
                     v.text(
@@ -2103,6 +2118,8 @@ priv fn draw_explain_overlay(s: AppState, mut v: tui.View<AppMsg>) {
     let mh = modal_dim(v.height(), 30u16, 4u16)
     let exp_title = if s.current_conn_dialect() == "MySQL" {
         "MySQL EXPLAIN"
+    } else if s.current_conn_dialect() == "SQLite" {
+        "SQLite EXPLAIN QUERY PLAN"
     } else {
         "ClickHouse EXPLAIN indexes = 1"
     }

@@ -1318,3 +1318,38 @@ test "Rulers: a hover or a press on the cell beside the bar grabs it; a huge sch
     assert state.schema_scroll == 42 - state.schema_list_h.to_u64()
     assert app.contains("table_42")
 }
+
+test "sqlite connection reports SQLite dialect and starter SQL" {
+    let cs: Vec<Connection> = []
+    cs.push(Connection {
+        id: "local-db",
+        name: "local-db",
+        kind: "sqlite",
+        host: "",
+        port: 0u16,
+        use_tls: false,
+        user: "",
+        password: "",
+        database: "main",
+        has_tunnel: false,
+        path: "/tmp/example.sqlite",
+    })
+    let s = AppState.new_with_storage(
+        move cs,
+        [],
+        AppConfig.default(),
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+    assert s.current_conn_dialect() == "SQLite"
+    assert s.editor.text() == DEFAULT_SQLITE_SQL
+    assert default_sql_for_kind("sqlite") == DEFAULT_SQLITE_SQL
+    assert default_sql_for_kind("mysql") == DEFAULT_MYSQL_SQL
+    assert default_sql_for_kind("clickhouse") == DEFAULT_SQL
+}

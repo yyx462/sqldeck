@@ -1,0 +1,324 @@
+namespace sqldeck
+
+priv fn ec_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn ec_sqlite_conn(move path: str) -> Connection {
+    Connection {
+        id: "local-sq",
+        name: "local-sq",
+        kind: "sqlite",
+        host: "",
+        port: 0u16,
+        use_tls: false,
+        user: "",
+        password: "",
+        database: "main",
+        has_tunnel: false,
+        path,
+    }
+}
+
+priv fn ec_matrix_conns() -> Vec<Connection> {
+    let cs: Vec<Connection> = []
+    cs.push(Connection {
+        id: "ch-main-http",
+        name: "ch-main",
+        kind: "clickhouse",
+        host: "127.0.0.1",
+        port: 8123u16,
+        use_tls: false,
+        user: "default",
+        password: "",
+        database: "default",
+        has_tunnel: false,
+    })
+    cs.push(Connection {
+        id: "mysql-main",
+        name: "mysql-main",
+        kind: "mysql",
+        host: "127.0.0.1",
+        port: 3306u16,
+        use_tls: false,
+        user: "reader",
+        password: "",
+        database: "app",
+        has_tunnel: false,
+    })
+    cs.push(ec_sqlite_conn("/tmp/example.sqlite"))
+    cs
+}
+
+priv fn ec_matrix_remotes() -> Vec<RemoteTarget> {
+    let rs: Vec<RemoteTarget> = []
+    rs.push(RemoteTarget {
+        id: "pg-ref",
+        name: "pg-ref",
+        kind: "postgresql",
+        remote_host: "10.0.0.30",
+        remote_port: 5432u16,
+        user: "reader",
+        password: "secret",
+        database: "warehouse",
+    })
+    rs
+}
+
+test "engine contract: real SQLite DB -> full TUI workflow (schema, counts, card, query, stats, explain, AI, drill)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sqldeck-contract-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("contract.sqlite")?
+
+        let setup_cmd = std.sys.command("sqlite3")
+        setup_cmd.args.push(db_path.clone())
+        setup_cmd.args.push(
+            "CREATE TABLE orders(id INTEGER PRIMARY KEY, label TEXT NOT NULL, amount REAL, tags TEXT, raw BLOB); INSERT INTO orders VALUES (1, 'alpha 中文', 10.5, '[\"a\",\"b\"]', X'DEADBEEF'), (2, 'beta''line\ntwo', 20.0, '[\"b\",\"c\"]', NULL); CREATE VIEW v_orders AS SELECT id, label FROM orders; CREATE VIRTUAL TABLE docs USING fts5(body);"
+        )
+        let _ = std.sys.Process.run(setup_cmd)?
+
+        let conn = ec_sqlite_conn(db_path.clone())
+        let conns: Vec<Connection> = [conn.clone()]
+        let state = AppState.new_with_storage(
+            move conns,
+            ec_matrix_remotes(),
+            AppConfig.default(),
+            AiPrefs { model: "", effort: "" },
+            ".",
+            "",
+            [],
+            [],
+            [],
+            "",
+            0u32,
+        )
+        let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+
+        // 1. Startup / Dialect / Starter SQL / Header pill
+        assert state.current_conn_dialect() == "SQLite"
+        assert state.editor.text() == DEFAULT_SQLITE_SQL
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("[local-sq]")
+
+        // 2. Conn/DB Picker (Space c)
+        let _ = update(mut state, .ConnDbsCached { conn_name: "local-sq", dbs: ["main"] })
+        let _ = update(mut state, .OpenTargetPicker)
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("SQLite")
+        assert app.contains("local-sq / main")
+        assert !app.contains("…")
+        let _ = update(mut state, .CloseOverlay)
+
+        // 3. Schema Sidebar with real row counts (regular table counted; view & virtual table 0)
+        let (active_db, dbs, tables, cols) = load_sqlite_schema(conn, "")?
+        let _ = update(mut state, .SchemaLoaded { active_db, dbs, tables, cols, err: .None })
+        assert state.tables.len() >= 3
+        let orders_idx: u64 = 0
+        let docs_idx: u64 = 0
+        let view_idx: u64 = 0
+        let found_orders = false
+        let found_docs = false
+        let found_view = false
+        let ti: u64 = 0
+        while ti < state.tables.len() {
+            if state.tables[ti].name == "orders" { orders_idx = ti; found_orders = true }
+            if state.tables[ti].name == "docs" { docs_idx = ti; found_docs = true }
+            if state.tables[ti].name == "v_orders" { view_idx = ti; found_view = true }
+            ti += 1
+        }
+        assert found_orders
+        assert found_docs
+        assert found_view
+        assert state.tables[orders_idx].total_rows == 2
+        assert state.tables[view_idx].engine == "view"
+        assert state.tables[view_idx].total_rows == 0
+        assert state.tables[docs_idx].engine == "virtual"
+        assert state.tables[docs_idx].total_rows == 0
+        state.selected_table = orders_idx
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("orders (2)")
+        assert app.contains("orders (2r)")
+
+        // 4. Autocomplete (`orders.`)
+        let (_rep_start, _pfx, ac) = complete_sql_at("SELECT orders.", 14, state.tables, state.db_columns, [])
+        assert ac.contains("id")
+        assert ac.contains("label")
+        assert ac.contains("amount")
+        assert ac.contains("tags")
+        assert ac.contains("raw")
+
+        // 5. Schema Preview SQL + live query execution + Results grid rendering
+        state.pending_reqs.clear()
+        let _ = update(mut state, .SelectTableByName { database: "main", name: "orders" })
+        let q_sql = state.editor.text()
+        assert q_sql == "SELECT *\nFROM main.orders\nLIMIT 50"
+        let qr = execute_sqlite(conn, "main", q_sql, true, DEFAULT_MAX_RESULT_ROWS)?
+        assert qr.columns[2].col_type == "REAL"
+        assert classify_col_type(qr.columns[2].col_type) == .Numeric
+        let _ = update(mut state, .QueryDone { sql: q_sql, result: .Some(qr), err: .None })
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("label")
+        assert app.contains("amount")
+        assert app.contains("alpha 中文")
+        assert app.contains("X'deadbeef'")
+
+        // 6. Visual Selection Stats over numeric `amount` column (col 2, rows 0..1)
+        let amt_cells: Vec<str> = []
+        if state.result is .Some(cur_res) {
+            amt_cells.push(cur_res.rows[0][2].clone())
+            amt_cells.push(cur_res.rows[1][2].clone())
+        }
+        let st = compute_selection_stats(amt_cells)
+        assert st.numeric_count == 2
+        let st_txt = format_selection_stats(st)
+        assert st_txt.contains("sum=30.5")
+        assert st_txt.contains("avg=15.25")
+
+        // 7a. Table Card for regular table `orders` (metadata + columns + DDL toggle + sample)
+        state.selected_table = orders_idx
+        state.pending_reqs.clear()
+        let _ = update(mut state, .OpenTableCard)
+        let card = fetch_sqlite_table_card(conn, "main", "orders")?
+        assert card.total_rows == 2
+        assert card.columns.len() == 5
+        assert card.sample.is_some()
+        let _ = update(mut state, .TableCardDone { card: .Some(card), err: .None })
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Rows: 2")
+        assert app.contains("Engine: table")
+        assert app.contains("Cols: 5")
+        assert app.contains("amount")
+        let _ = update(mut state, .ToggleTableCardDdl)
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("CREATE TABLE orders")
+        let _ = update(mut state, .CloseOverlay)
+
+        // 7b. Table Card for virtual table `docs` (does not fail without extension)
+        let vcard = fetch_sqlite_table_card(conn, "main", "docs")?
+        assert vcard.engine == "virtual"
+        assert vcard.ddl.contains("CREATE VIRTUAL TABLE docs")
+        assert vcard.sample.is_none()
+        state.show_table_card = true
+        let _ = update(mut state, .TableCardDone { card: .Some(vcard), err: .None })
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("Engine: virtual")
+        let _ = update(mut state, .CloseOverlay)
+
+        // 8. EXPLAIN QUERY PLAN modal
+        state.pending_reqs.clear()
+        let plan = explain_sqlite(conn, "main", "SELECT * FROM orders WHERE id = 1;")?
+        state.show_explain = true
+        let _ = update(mut state, .ExplainDone { text: .Some(plan), err: .None })
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("SQLite EXPLAIN QUERY PLAN")
+        assert app.contains("orders")
+        let _ = update(mut state, .CloseOverlay)
+
+        // 9. AI Selection Prompt (dialect must be SQLite; no ClickHouse or @remote leaks)
+        state.pending_reqs.clear()
+        state.focus = .Results
+        state.res_row = 0
+        state.res_col = 0
+        let _ = update(mut state, .AskAiAboutSelection)
+        let saw_ai_prompt = false
+        for req in state.pending_reqs {
+            if req is .AskAi { prompt, .. } {
+                saw_ai_prompt = true
+                assert prompt.contains("SQLite")
+                assert !prompt.contains("ClickHouse")
+                assert !prompt.contains("@pg-ref")
+            }
+        }
+        assert saw_ai_prompt
+
+        // 10. Array Drill-down (`a` + `J`) generates executable SQLite `json_each` SQL
+        state.focus = .Results
+        state.res_row = 0
+        state.res_col = 3 // tags column
+        let _ = update(mut state, .OpenArrayDrill)
+        assert state.show_array_drill
+        let _ = handle_event(mut state, ec_key(74u32, 0u8), b"") // 'J'
+        let drill_sql = state.editor.text()
+        assert drill_sql.contains("json_each")
+        assert !drill_sql.contains("arrayJoin")
+        let drill_res = execute_sqlite(conn, "main", drill_sql, true, 50)?
+        assert drill_res.rows.len() == 3
+
+        // 11. Read-only blocks writes; read-write mutates and schema reload updates rendered count
+        let ro_blocked = try {
+            let _ = execute_sqlite(conn, "main", "DELETE FROM orders WHERE id = 1;", true, 10)?
+            false
+        } catch {
+            DbError { .. } => true,
+        }
+        assert ro_blocked
+        let _ = execute_sqlite(conn, "main", "DELETE FROM orders WHERE id = 1;", false, 10)?
+        let (adb2, dbs2, tbls2, cols2) = load_sqlite_schema(conn, "")?
+        let _ = update(mut state, .SchemaLoaded { active_db: adb2, dbs: dbs2, tables: tbls2, cols: cols2, err: .None })
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains("orders (1)")
+    }
+}
+
+test "engine contract: dialect matrix (ClickHouse, MySQL, SQLite) never leaks wrong dialect across header, picker, explain, AI" {
+    let state = AppState.new_with_storage(
+        ec_matrix_conns(),
+        ec_matrix_remotes(),
+        AppConfig.default(),
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = update(mut state, .QueryDone {
+        sql: "SELECT 1 AS x",
+        result: .Some(QueryResult {
+            columns: [ColumnMeta { name: "x", col_type: "INTEGER" }],
+            rows: [["1"]],
+            elapsed_ms: 1,
+            rows_read: 1,
+            summary: "1 rows (1 ms)",
+        }),
+        err: .None,
+    })
+
+    let cases: Vec<(u64, str, str, str, bool)> = []
+    cases.push((0, "ClickHouse", DEFAULT_SQL.clone(), "ClickHouse EXPLAIN indexes = 1", true))
+    cases.push((1, "MySQL", DEFAULT_MYSQL_SQL.clone(), "MySQL EXPLAIN", false))
+    cases.push((2, "SQLite", DEFAULT_SQLITE_SQL.clone(), "SQLite EXPLAIN QUERY PLAN", false))
+
+    for entry in cases {
+        let (idx, dialect, want_sql, want_explain_title, want_remotes) = entry
+        state.ai_running = false
+        let _ = update(mut state, .SelectConn { idx })
+        assert state.current_conn_dialect() == dialect
+        assert state.editor.text() == want_sql
+
+        state.show_explain = true
+        state.explain_loading = false
+        state.explain_text = "plan ok"
+        let _ = app.draw { mut v => draw_app(mut state, mut v) }
+        assert app.contains(want_explain_title)
+        let _ = update(mut state, .CloseOverlay)
+
+        state.pending_reqs.clear()
+        state.res_row = 0
+        state.res_col = 0
+        let _ = update(mut state, .AskAiAboutSelection)
+        let saw = false
+        for req in state.pending_reqs {
+            if req is .AskAi { prompt, .. } {
+                saw = true
+                assert prompt.contains(dialect)
+                assert prompt.contains("@pg-ref") == want_remotes
+            }
+        }
+        assert saw
+    }
+}

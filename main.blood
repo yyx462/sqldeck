@@ -139,7 +139,7 @@ priv fn run_db_worker(
     rx: std.sync.Channel<WorkerReq>,
     ui_tx: std.sync.Sink<AppMsg>,
     waker: terminal.Waker,
-) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
     while true {
         let req = rx.recv() catch { std.sync.ChannelClosed => break }
         match req {
@@ -172,6 +172,21 @@ priv fn run_db_worker(
                 std.sync.Channel.release(move done)
             },
             .LoadSchema { conn, database, tunnel_cmd } => {
+                if conn.kind == "sqlite" {
+                    let res: Result<(str, Vec<str>, Vec<TableInfo>, Vec<TableColumnEntry>), DbError> = try {
+                        load_sqlite_schema(conn, database)?
+                    }
+                    match res {
+                        .Ok((resolved_db, dbs, tables, cols)) => {
+                            let _ = ui_tx.try_send(.SchemaLoaded { active_db: resolved_db, dbs, tables, cols, err: .None })
+                        },
+                        .Err(e) => {
+                            let _ = ui_tx.try_send(.SchemaLoaded { active_db: "", dbs: [], tables: [], cols: [], err: .Some(e.message) })
+                        },
+                    }
+                    let _ = waker.wake()
+                    continue
+                }
                 if conn.kind == "mysql" {
                     let res: Result<(str, Vec<str>, Vec<TableInfo>, Vec<TableColumnEntry>), DbError> = try {
                         load_mysql_schema(conn, database)?
@@ -253,6 +268,10 @@ priv fn run_db_worker(
                     try {
                         execute_mysql(conn, database, sql, readonly, query_id, DEFAULT_MAX_RESULT_ROWS)?
                     }
+                } else if conn.kind == "sqlite" {
+                    try {
+                        execute_sqlite(conn, database, sql, readonly, DEFAULT_MAX_RESULT_ROWS)?
+                    }
                 } else {
                     try {
                         execute_clickhouse_with_remotes(
@@ -282,6 +301,8 @@ priv fn run_db_worker(
             .ExplainSql { conn, database, sql, remotes } => {
                 let res: Result<str, DbError> = if conn.kind == "mysql" {
                     try { explain_mysql(conn, database, sql)? }
+                } else if conn.kind == "sqlite" {
+                    try { explain_sqlite(conn, database, sql)? }
                 } else {
                     try { explain_clickhouse_with_remotes(conn, database, sql, remotes)? }
                 }
@@ -298,6 +319,8 @@ priv fn run_db_worker(
             .LoadTableCard { conn, database, table } => {
                 let res: Result<TableCard, DbError> = if conn.kind == "mysql" {
                     try { fetch_mysql_table_card(conn, database, table)? }
+                } else if conn.kind == "sqlite" {
+                    try { fetch_sqlite_table_card(conn, database, table)? }
                 } else {
                     try { fetch_table_card(conn, database, table)? }
                 }
@@ -393,6 +416,8 @@ priv fn run_util_worker(
                     let c = conns[idx].clone()
                     let res: Result<Vec<str>, DbError> = if c.kind == "mysql" {
                         try { list_mysql_databases(c)? }
+                    } else if c.kind == "sqlite" {
+                        try { list_sqlite_databases(c)? }
                     } else {
                         try { list_databases(c)? }
                     }
@@ -403,11 +428,11 @@ priv fn run_util_worker(
                     idx += 1
                 }
             },
-            .LoadConnTabs { dir, conn_name, is_mysql } => {
+            .LoadConnTabs { dir, conn_name, conn_kind } => {
                 let loaded = load_saved_tabs(dir)
                 let final_tabs = if loaded.is_empty() {
                     let t: Vec<str> = []
-                    t.push(if is_mysql { DEFAULT_MYSQL_SQL.clone() } else { DEFAULT_SQL.clone() })
+                    t.push(default_sql_for_kind(conn_kind))
                     t
                 } else {
                     loaded
@@ -418,6 +443,9 @@ priv fn run_util_worker(
             .CancelQuery { conn, query_id } => {
                 let res: Result<(), DbError> = if conn.kind == "mysql" {
                     try { cancel_mysql_query(conn, query_id)? }
+                } else if conn.kind == "sqlite" {
+                    cancel_sqlite_query(conn, query_id)
+                    .Ok(())
                 } else {
                     try { cancel_clickhouse_query(conn, query_id)? }
                 }
@@ -487,7 +515,7 @@ priv fn run_cli_query(
     remotes: Vec<RemoteTarget>,
     conn_filter: str,
     sql: str,
-) -> u8 needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if conns.is_empty() {
         std.sys.Stdio.eprintln("sqldeck: no connections found (run `sqldeck --init` to create starter config)")
         return 1u8
@@ -509,6 +537,13 @@ priv fn run_cli_query(
     }
     let res = if chosen.kind == "mysql" {
         execute_mysql(chosen, chosen.database, sql, true, "", DEFAULT_MAX_RESULT_ROWS) catch {
+            e => {
+                std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
+                return 1u8
+            }
+        }
+    } else if chosen.kind == "sqlite" {
+        execute_sqlite(chosen, chosen.database, sql, true, DEFAULT_MAX_RESULT_ROWS) catch {
             e => {
                 std.sys.Stdio.eprintln("sqldeck error (${e.status}): ${e.message}")
                 return 1u8
@@ -614,6 +649,12 @@ pub fn main() -> u8 {
                     std.Malformed => DbConfig { connections: [], remotes: [] },
                 }
                 for c in db_cfg.connections {
+                    if c.kind == "sqlite" {
+                        std.sys.Stdio.write_out("${c.name}\t${c.id}\tsqlite://${c.path}\t${c.database}\n") catch {
+                            std.sys.IoError { .. } => return 1u8
+                        }
+                        continue
+                    }
                     let proto = if c.kind == "mysql" {
                         "mysql"
                     } else if c.use_tls {
@@ -672,7 +713,7 @@ pub fn main() -> u8 {
                     }
                 }
             }
-            if cli_tun_ids.is_empty() {
+            if cli_conn.is_empty() {
                 cli_tun_ids = tunnel_ids.clone()
             }
             lease_tunnels(tun_cmd, cli_tun_ids)

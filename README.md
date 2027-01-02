@@ -7,7 +7,7 @@
 
 `sqldeck` brings a full multi-pane SQL workbench to your terminal: schema browser, Vim modal editor with schema-aware autocomplete, type-aligned results grid with visual selection stats and Array/JSON drill-down, **zero-credential cross-database joins**, and a vendor-agnostic **ACP (Agent Client Protocol)** AI copilot sidebar.
 
-> **Engine status:** Native **ClickHouse** (HTTP & HTTPS / ClickHouse Cloud) and pure-Blood **MySQL** (Wire Protocol v10 — zero local `mysql` CLI required) primary connections, plus federated cross-connection querying into **MySQL**, **ClickHouse**, and **PostgreSQL** via `@remote` macros.
+> **Engine status:** Native **ClickHouse** (HTTP & HTTPS / ClickHouse Cloud), pure-Blood **MySQL** (Wire Protocol v10 — zero local `mysql` CLI required), and local **SQLite** (via `sqlite3` CLI with read-only URI safety and BLOB-safe `.mode quote` decoding) primary connections, plus federated cross-connection querying into **MySQL**, **ClickHouse**, and **PostgreSQL** via `@remote` macros.
 
 ---
 
@@ -103,6 +103,10 @@ remote_host = 10.0.0.20
 remote_port = 3306
 user = readonly
 password = env:MYSQL_READONLY_PASSWORD
+
+[local-sqlite]
+type = sqlite
+path = ~/data/app.sqlite
 ```
 
 ### App Preferences (`config.ini`)
@@ -158,10 +162,11 @@ sqldeck --version
 | File | Role |
 |---|---|
 | `package.blood` | Blood package manifest + explicit OS capability grants |
-| `config.blood` | `connections.ini` + `config.ini` parser (ClickHouse HTTP/S + MySQL), `env:` secrets, `--init`, `0600` check |
+| `config.blood` | `connections.ini` + `config.ini` parser (ClickHouse HTTP/S + MySQL + SQLite), `env:` secrets, `--init`, `0600` check |
 | `remote.blood` | Zero-credential cross-connection SQL macro expander, secret redactor, RO statement guard, AI remote catalog |
 | `engine.blood` | ClickHouse HTTP/HTTPS client (`JSONCompact`, `query_id` cancel, `EXPLAIN indexes = 1`, Table Card) & statement-at-cursor parser |
 | `mysql.blood` | Pure-Blood MySQL Wire Protocol v10 client (`mysql_native_password` + `caching_sha2_password`, schema, `EXPLAIN`, Table Card, server-side `RO`, `KILL QUERY`) |
+| `sqlite.blood` | Local SQLite engine (`sqlite3` CLI, read-only URI mode, BLOB-safe `.mode quote` parser, schema skipping virtual tables, `EXPLAIN QUERY PLAN`, Table Card) |
 | `vim.blood` | Full Vim NORMAL motion, operator, and text-object engine + word-aware soft-wrap & dynamic viewport tracking |
 | `acp.blood` | Vendor-agnostic ACP stdio JSON-RPC client with dynamic `configOptions` model/effort discovery & dialect-aware prompts |
 | `highlight.blood` | SQL + `@remote` syntax tokenizer, ClickHouse/MySQL type classifier, live selection stats, schema & `@remote` autocomplete |
