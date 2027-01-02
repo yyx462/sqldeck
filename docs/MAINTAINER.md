@@ -10,7 +10,7 @@ Operational checklist and saved reply templates for handling public issues and p
    - Could secrets leak into tabs, history, toast messages, logs, or AI prompts?
    - Does `package.blood` add any new OS capability (`Process`, `Net`, `Fs`) or FFI grant? Scrutinize every grant change.
    - Any changes to `.github/workflows/`? Inspect carefully before approving CI runs from first-time forks.
-4. **Tests included?** Logic changes need unit tests; UI/keymap changes need `tui.TestApp` tests in `app_tests.blood`.
+4. **Tests included?** Logic changes need unit tests; UI/keymap changes need `tui.TestApp` tests in `tests/app_tests.blood`.
 
 ## Saved Reply Templates
 
@@ -18,7 +18,7 @@ Operational checklist and saved reply templates for handling public issues and p
 > Thanks for the PR and for giving Blood / `sqldeck` a spin!
 >
 > The direction looks solid. Before merging, could you:
-> - [ ] Add a focused test in `*_tests.blood` covering the new behavior
+> - [ ] Add a focused test in `tests/*_tests.blood` covering the new behavior
 > - [ ] Run `blood check && blood lint && blood test` locally
 >
 > Happy to merge once those are green.
@@ -43,7 +43,7 @@ Operational checklist and saved reply templates for handling public issues and p
 
 ## Release Checklist
 
-1. Bump `version` in `package.blood` and `APP_VERSION` in `main.blood` (must match — enforced by `scripts/check_public_hygiene.sh`).
+1. Bump `version` in `package.blood` and `APP_VERSION` in `src/main.blood` (must match — enforced by `scripts/check_public_hygiene.sh`).
 2. Run `./scripts/check_public_hygiene.sh && ./scripts/build.sh`.
 3. Update release notes and tag:
    ```sh
