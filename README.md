@@ -162,18 +162,19 @@ sqldeck --version
 | File | Role |
 |---|---|
 | `package.blood` | Blood package manifest + explicit OS capability grants |
-| `config.blood` | `connections.ini` + `config.ini` parser (ClickHouse HTTP/S + MySQL + SQLite), `env:` secrets, `--init`, `0600` check |
-| `remote.blood` | Zero-credential cross-connection SQL macro expander, secret redactor, RO statement guard, AI remote catalog |
-| `engine.blood` | ClickHouse HTTP/HTTPS client (`JSONCompact`, `query_id` cancel, `EXPLAIN indexes = 1`, Table Card) & statement-at-cursor parser |
-| `mysql.blood` | Pure-Blood MySQL Wire Protocol v10 client (`mysql_native_password` + `caching_sha2_password`, schema, `EXPLAIN`, Table Card, server-side `RO`, `KILL QUERY`) |
-| `sqlite.blood` | Local SQLite engine (`sqlite3` CLI, read-only URI mode, BLOB-safe `.mode quote` parser, schema skipping virtual tables, `EXPLAIN QUERY PLAN`, Table Card) |
-| `vim.blood` | Full Vim NORMAL motion, operator, and text-object engine + word-aware soft-wrap & dynamic viewport tracking |
-| `acp.blood` | Vendor-agnostic ACP stdio JSON-RPC client with dynamic `configOptions` model/effort discovery & dialect-aware prompts |
-| `highlight.blood` | SQL + `@remote` syntax tokenizer, ClickHouse/MySQL type classifier, live selection stats, schema & `@remote` autocomplete |
-| `storage.blood` | Autosaved per-connection `.sql` tabs, JSONL history, recent `conn/db` MRU, AI prefs, RFC 4180 CSV export |
-| `tunnel.blood` | Optional pluggable tunnel CLI lease + detached live-PID idle keeper (no-op unless configured) |
-| `app.blood` / `view.blood` | Pure state machine + declarative `tui.View` layout, Text Inspector, unified Conn/DB picker, and modals |
-| `main.blood` | Native entrypoint, 3 parallel workers, cross-platform clipboard read/write + OSC 52 fallback, headless CLI |
+| `src/main.blood` | Native entrypoint, 3 parallel workers, cross-platform clipboard read/write + OSC 52 fallback, headless CLI |
+| `src/config.blood` | `connections.ini` + `config.ini` parser (ClickHouse HTTP/S + MySQL + SQLite), `env:` secrets, `--init`, `0600` check |
+| `src/storage.blood` | Autosaved per-connection `.sql` tabs, JSONL history, recent `conn/db` MRU, AI prefs, RFC 4180 CSV export |
+| `src/tunnel.blood` | Optional pluggable tunnel CLI lease + detached live-PID idle keeper (no-op unless configured) |
+| `src/acp.blood` | Vendor-agnostic ACP stdio JSON-RPC client with dynamic `configOptions` model/effort discovery & dialect-aware prompts |
+| `src/engines/engine.blood` | ClickHouse HTTP/HTTPS client (`JSONCompact`, `query_id` cancel, `EXPLAIN indexes = 1`, Table Card) & statement-at-cursor parser |
+| `src/engines/mysql.blood` | Pure-Blood MySQL Wire Protocol v10 client (`mysql_native_password` + `caching_sha2_password`, schema, `EXPLAIN`, Table Card, server-side `RO`, `KILL QUERY`) |
+| `src/engines/sqlite.blood` | Local SQLite engine (`sqlite3` CLI, read-only URI mode, BLOB-safe `.mode quote` parser, schema skipping virtual tables, `EXPLAIN QUERY PLAN`, Table Card) |
+| `src/engines/remote.blood` | Zero-credential cross-connection SQL macro expander, secret redactor, RO statement guard, AI remote catalog |
+| `src/ui/app.blood` / `src/ui/view.blood` | Pure state machine + declarative `tui.View` layout, Text Inspector, unified Conn/DB picker, and modals |
+| `src/ui/vim.blood` | Full Vim NORMAL motion, operator, and text-object engine + word-aware soft-wrap & dynamic viewport tracking |
+| `src/ui/highlight.blood` | SQL + `@remote` syntax tokenizer, ClickHouse/MySQL type classifier, live selection stats, schema & `@remote` autocomplete |
+| `tests/*_tests.blood` | Unit suites, `tui.TestApp` UI tests, and `tests/engine_contract_tests.blood` Engine × TUI contract verification |
 
 ---
 

@@ -23,7 +23,7 @@ blood test                       # unit + headless tui.TestApp suite
 - **Keep it small and verifiable:** One logical change per PR, accompanied by unit or `tui.TestApp` tests.
 - **No personal or vendor lock-in:** Do not hardcode personal file paths, private IPs (`192.168.*`), internal CLIs, or specific AI vendor models. Put personalization behind `~/.config/sqldeck/config.ini`.
 - **No secrets in tests or fixtures:** Use RFC 5737/generic addresses (`10.0.0.x`, `198.51.100.x`) and placeholder names (`ch-prod`, `mysql-app`).
-- **UI changes:** Add a `tui.TestApp` test in `app_tests.blood` proving the layout renders without truncation (`…`) and handles keybindings cleanly.
+- **UI changes:** Add a `tui.TestApp` test in `tests/app_tests.blood` proving the layout renders without truncation (`…`) and handles keybindings cleanly.
 - **Zero lint warnings:** CI enforces `blood lint` with 0 findings.
 
 ## AI-Assisted Pull Requests

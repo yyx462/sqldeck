@@ -35,9 +35,9 @@ check_absent "hardcoded personal AI vendor models" '(zhipuai-coding-plan|glm-5\.
 check_absent "possible secret token" '(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})'
 
 pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
-app_ver="$(sed -n 's/^pub const APP_VERSION: str = "\([^"]*\)".*/\1/p' main.blood | head -n 1)"
+app_ver="$(sed -n 's/^pub const APP_VERSION: str = "\([^"]*\)".*/\1/p' src/main.blood | head -n 1)"
 if [ -z "$pkg_ver" ] || [ "$pkg_ver" != "$app_ver" ]; then
-    echo "FAIL [version mismatch]: package.blood='$pkg_ver' vs main.blood='$app_ver'"
+    echo "FAIL [version mismatch]: package.blood='$pkg_ver' vs src/main.blood='$app_ver'"
     fail=1
 fi
 
