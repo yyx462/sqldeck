@@ -390,9 +390,56 @@ pub fn list_sqlite_databases(conn: Connection) -> Vec<str> needs { std.sys.Proce
     dbs
 }
 
+priv const SQLITE_COUNT_BATCH_SIZE: u64 = 100
+
+/// Counts rows for all regular SQLite tables (`engine == "table"`) in batched `UNION ALL` queries
+/// (well below SQLite's 500-term `SQLITE_MAX_COMPOUND_SELECT` limit). Skips views and virtual tables.
+priv fn load_sqlite_table_counts(
+    conn: Connection,
+    active_db: str,
+    tables: Vec<TableInfo>,
+) -> Map<str, u64> needs { std.sys.Process, std.sys.Fs } {
+    let counts = Map.new<str, u64>()
+    let names: Vec<str> = []
+    for t in tables {
+        if t.engine == "table" {
+            names.push(t.name.clone())
+        }
+    }
+    let idx: u64 = 0
+    while idx < names.len() {
+        let parts: Vec<str> = []
+        let end = if idx + SQLITE_COUNT_BATCH_SIZE < names.len() {
+            idx + SQLITE_COUNT_BATCH_SIZE
+        } else {
+            names.len()
+        }
+        while idx < end {
+            let tbl = names[idx].clone()
+            let esc_lit = escape_sql_str(tbl)
+            let q_tbl = "${escape_sqlite_ident(active_db)}.${escape_sqlite_ident(tbl)}"
+            parts.push("SELECT '${esc_lit}' AS tbl, COUNT(*) AS n FROM ${q_tbl}")
+            idx += 1
+        }
+        let sql = "${std.text.join(parts, " UNION ALL ")};"
+        let batch_res: Result<QueryResult, DbError> = try {
+            execute_sqlite(conn, active_db, sql, true, SQLITE_COUNT_BATCH_SIZE)?
+        }
+        if batch_res is .Ok(res) {
+            for row in res.rows {
+                if row.len() >= 2 {
+                    let n = std.num.parse_u64(row[1]) catch { std.Malformed => 0, std.Overflow => 0 }
+                    counts.insert(row[0].clone(), n)
+                }
+            }
+        }
+    }
+    counts
+}
+
 /// Loads databases, tables, and columns from a local SQLite database.
 /// Virtual tables (e.g. `sqlite-vec` `vec0`) are listed with engine `"virtual"` and skipped in
-/// `pragma_table_info` so stock `sqlite3` never fails schema loading when an extension is absent.
+/// `pragma_table_info` and row-count queries so stock `sqlite3` never fails when an extension is absent.
 pub fn load_sqlite_schema(
     conn: Connection,
     database: str,
@@ -415,6 +462,13 @@ pub fn load_sqlite_schema(
                 total_rows: 0,
             })
         }
+    }
+    let counts = load_sqlite_table_counts(conn, active_db, tables)
+    let ti: u64 = 0
+    while ti < tables.len() {
+        let name = tables[ti].name.clone()
+        tables[ti].total_rows = counts.lookup(name) ?? 0
+        ti += 1
     }
 
     let col_q = "SELECT m.name AS tbl, p.name AS col, p.type AS col_type FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' AND UPPER(COALESCE(m.sql, '')) NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY m.name, p.cid LIMIT 8000;"

@@ -84,8 +84,10 @@ test "sqlite engine works end-to-end on a real temp SQLite database" {
         assert tables.len() == 2
         assert tables[0].name == "items"
         assert tables[0].engine == "table"
+        assert tables[0].total_rows == 2
         assert tables[1].name == "v_items"
         assert tables[1].engine == "view"
+        assert tables[1].total_rows == 0
         assert cols.len() == 6
 
         // Leading SQL comment must not be mistaken for a CLI option.
@@ -108,6 +110,12 @@ test "sqlite engine works end-to-end on a real temp SQLite database" {
         let _ = execute_sqlite(conn, "main", "INSERT INTO items VALUES (3, 'gamma', 1.25, NULL);", false, 10)?
         let after = execute_sqlite(conn, "main", "SELECT COUNT(*) AS n FROM items;", true, 10)?
         assert after.rows[0][0] == "3"
+
+        let (_adb, _dbs3, tables_after, _cols2) = load_sqlite_schema(conn, "")?
+        assert tables_after[0].name == "items"
+        assert tables_after[0].total_rows == 3
+        assert tables_after[1].name == "v_items"
+        assert tables_after[1].total_rows == 0
 
         let plan = explain_sqlite(conn, "main", "SELECT * FROM items WHERE id = 1;")?
         assert plan.contains("SEARCH items") || plan.contains("items")
