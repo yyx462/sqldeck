@@ -56,15 +56,9 @@ priv fn key_tag(mut v: tui.View<AppMsg>, tag: str) {
 /// passes — rows for a vertical ruler, columns for a horizontal one.
 priv fn draw_ruler_v(mut v: tui.View<AppMsg>, key: str, track_h: u64, view_h: u64, content_h: u64, offset: u64, hot: bool) {
     let th = v.theme()
-    // hot = hovered or being dragged: the column lights up so the thin bar reads as "expanded"
+    // hot = hovered or being dragged: only the thumb lights up (selected background, bold)
     let lit = hot || v.is_hovered(v.child_id(key))
-    v.col_keyed(
-        key,
-        width: .fixed(1),
-        height: .fixed(if track_h > 65535 { 65535u16 } else { track_h.to_u16() }),
-        gap: 0,
-        background: if lit { th.selected } else { tui.Color {} },
-    ) { mut v =>
+    v.col_keyed(key, width: .fixed(1), height: .fixed(if track_h > 65535 { 65535u16 } else { track_h.to_u16() }), gap: 0) { mut v =>
         if content_h > view_h && track_h > 0 {
             let raw_thumb = (track_h * view_h) / content_h
             let thumb = if raw_thumb < 1 { 1 } else if raw_thumb > track_h { track_h } else { raw_thumb }
@@ -74,11 +68,13 @@ priv fn draw_ruler_v(mut v: tui.View<AppMsg>, key: str, track_h: u64, view_h: u6
             let i: u64 = 0
             while i < track_h {
                 let on = i >= top && i < top + thumb
+                // only the thumb reacts to the pointer: the track stays quiet
                 v.text(
                     if on { "┃" } else { "│" },
                     width: .fixed(1),
                     height: .fixed(1),
-                    foreground: if on || lit { th.accent.foreground } else { th.border },
+                    foreground: if on { th.accent.foreground } else { th.border },
+                    background: if on && lit { th.selected } else { tui.Color {} },
                     bold: on && lit,
                 )
                 i += 1
@@ -104,7 +100,6 @@ priv fn draw_ruler_h(mut v: tui.View<AppMsg>, key: str, track_w: u64, view_w: u6
         width: .fixed(if track_w > 65535 { 65535u16 } else { track_w.to_u16() }),
         height: .fixed(1),
         gap: 0,
-        background: if lit { th.selected } else { tui.Color {} },
     ) { mut v =>
         let i: u64 = 0
         while i < track_w {
@@ -113,7 +108,8 @@ priv fn draw_ruler_h(mut v: tui.View<AppMsg>, key: str, track_w: u64, view_w: u6
                 if on { "━" } else { "─" },
                 width: .fixed(1),
                 height: .fixed(1),
-                foreground: if on || lit { th.accent.foreground } else { th.border },
+                foreground: if on { th.accent.foreground } else { th.border },
+                background: if on && lit { th.selected } else { tui.Color {} },
                 bold: on && lit,
             )
             i += 1
