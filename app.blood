@@ -2333,7 +2333,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 set_toast(mut s, "Select rows in Results first (v/V or focus a row)", true)
                 return .Redraw
             }
-            let q = "Explain these result rows and suggest a follow-up ClickHouse SQL check:\n${payload}"
+            let q = "Explain these result rows and suggest a follow-up ${s.current_conn_dialect()} SQL check:\n${payload}"
             queue_ask_ai_with_question(mut s, q)
             .Redraw
         },
@@ -3328,15 +3328,25 @@ priv fn handle_array_drill_key(mut s: AppState, code: u32, mods: u8) -> tui.Acti
         s.pending_reqs.push(.CopyText { text: s.array_items[s.array_selected].clone(), label: "array item [${s.array_selected}]" })
         return .Redraw
     }
-    if !has_ctrl && code == 74u32 { // J inserts ARRAY JOIN template into editor
+    if !has_ctrl && code == 74u32 { // J inserts array-expand template into editor
         let base_sql = s.editor.text().trim()
-        let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+        let is_sqlite = s.current_conn_dialect() == "SQLite"
+        let next_sql = if is_sqlite {
+            let sub = base_sql.clone()
+            while sub.ends_with(";") {
+                sub = sub[0..(sub.len() - 1)].trim()
+            }
+            "SELECT je.value AS elem, COUNT(*) AS cnt\nFROM (\n${sub}\n) AS _src, json_each(_src.${s.array_col_name}) AS je\nGROUP BY je.value\nORDER BY cnt DESC\nLIMIT 50"
+        } else {
+            "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+        }
+        let toast_lbl = if is_sqlite { "json_each" } else { "ARRAY JOIN" }
         s.editor.set_text(move next_sql)
         sync_active_tab(mut s)
         s.show_array_drill = false
         s.focus = .Editor
         s.editor_insert = false
-        set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
+        set_toast(mut s, "Generated ${toast_lbl} query for ${s.array_col_name}", false)
         return .Redraw
     }
     .None

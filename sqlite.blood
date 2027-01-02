@@ -573,6 +573,23 @@ pub fn fetch_sqlite_table_card(
         DbError { .. } => []
     }
 
+    let total_bytes: u64 = try {
+        let bres = execute_sqlite(
+            conn,
+            active_db,
+            "SELECT COALESCE(SUM(pgsize), 0) AS sz FROM dbstat WHERE name = '${escape_sql_str(table)}';",
+            true,
+            1,
+        )?
+        if bres.rows.len() > 0 && bres.rows[0].len() > 0 {
+            std.num.parse_u64(bres.rows[0][0]) catch { std.Malformed => 0, std.Overflow => 0 }
+        } else {
+            0
+        }
+    } catch {
+        DbError { .. } => 0
+    }
+
     let sample_res: Option<QueryResult> = try {
         .Some(execute_sqlite(conn, active_db, "SELECT * FROM ${q_table} LIMIT 5;", true, 5)?)
     } catch {
@@ -586,7 +603,7 @@ pub fn fetch_sqlite_table_card(
         partition_key: "",
         sorting_key: "",
         total_rows,
-        total_bytes: 0,
+        total_bytes,
         ddl,
         columns: cols_res,
         sample: sample_res,
