@@ -77,7 +77,7 @@ pub enum WorkerReq {
     // Fast utility worker lane (never blocked by slow SQL or AI)
     LeaseExtraTunnels { tunnel_cmd: str, ids: Vec<str> },
     WarmAllDbs { conns: Vec<Connection>, tunnel_cmd: str },
-    LoadConnTabs { dir: str, conn_name: str, is_mysql: bool },
+    LoadConnTabs { dir: str, conn_name: str, conn_kind: str },
     CancelQuery { conn: Connection, query_id: str },
     CopyText { text: str, label: str },
     ReadClipboard { target: Pane },
@@ -341,6 +341,17 @@ pub const RES_VIEW_ROWS: u64 = 16
 pub const RES_VIEW_COLS: u64 = 6
 pub const DEFAULT_SQL: str = "SELECT version() AS v,\n       currentDatabase() AS db, now() AS ts"
 pub const DEFAULT_MYSQL_SQL: str = "SELECT VERSION() AS v,\n       DATABASE() AS db, NOW() AS ts"
+pub const DEFAULT_SQLITE_SQL: str = "SELECT name, type\nFROM sqlite_master\nWHERE type IN ('table', 'view')\nORDER BY name\nLIMIT 50"
+
+pub fn default_sql_for_kind(kind: str) -> str {
+    if kind == "mysql" {
+        DEFAULT_MYSQL_SQL.clone()
+    } else if kind == "sqlite" {
+        DEFAULT_SQLITE_SQL.clone()
+    } else {
+        DEFAULT_SQL.clone()
+    }
+}
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -453,10 +464,10 @@ pub fn AppState.new_with_storage(
     move startup_warn: str,
     pid: u32,
 ) -> AppState {
-    let first_is_mysql = connections.len() > 0 && connections[0].kind == "mysql"
+    let first_kind = if connections.len() > 0 { connections[0].kind.clone() } else { "clickhouse" }
     let tabs = if saved_tabs.is_empty() {
         let t: Vec<str> = []
-        t.push(if first_is_mysql { DEFAULT_MYSQL_SQL.clone() } else { DEFAULT_SQL.clone() })
+        t.push(default_sql_for_kind(first_kind))
         t
     } else {
         saved_tabs
@@ -686,7 +697,13 @@ pub fn AppState.current_conn_name(s: AppState) -> str {
 
 pub fn AppState.current_conn_dialect(s: AppState) -> str {
     if s.current_conn() is .Some(c) {
-        if c.kind == "mysql" { "MySQL" } else { "ClickHouse" }
+        if c.kind == "mysql" {
+            "MySQL"
+        } else if c.kind == "sqlite" {
+            "SQLite"
+        } else {
+            "ClickHouse"
+        }
     } else {
         "ClickHouse"
     }
@@ -1594,7 +1611,7 @@ priv fn queue_run_query(mut s: AppState) {
 
 priv fn queue_explain(mut s: AppState, sql: str) {
     let .Some(conn) = s.current_conn() else {
-        set_toast(mut s, "No ClickHouse connection", true)
+        set_toast(mut s, "No active connection", true)
         return
     }
     if sql.trim().is_empty() {
@@ -1645,7 +1662,7 @@ priv fn queue_ask_ai_with_question(mut s: AppState, question: str) {
     }
     let conn_name = s.current_conn_name()
     let dialect = s.current_conn_dialect()
-    let remotes_hint = if dialect == "MySQL" { "" } else { format_remotes_for_ai(s.remotes) }
+    let remotes_hint = if dialect == "ClickHouse" { format_remotes_for_ai(s.remotes) } else { "" }
     let prompt = build_copilot_prompt(CopilotContext {
         conn_name,
         dialect,
@@ -1812,10 +1829,10 @@ priv fn switch_to_conn_and_db(mut s: AppState, idx: u64, explicit_db: str) {
             s.pending_reqs.push(.LoadConnTabs {
                 dir: tabs_dir_for(s.state_root, target_conn.name),
                 conn_name: target_conn.name.clone(),
-                is_mysql: target_conn.kind == "mysql",
+                conn_kind: target_conn.kind.clone(),
             })
         } else {
-            let def_sql = if target_conn.kind == "mysql" { DEFAULT_MYSQL_SQL.clone() } else { DEFAULT_SQL.clone() }
+            let def_sql = default_sql_for_kind(target_conn.kind)
             s.tabs = [def_sql.clone()]
             s.active_tab = 0
             s.editor.set_text(def_sql)
@@ -2316,7 +2333,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
                 set_toast(mut s, "Select rows in Results first (v/V or focus a row)", true)
                 return .Redraw
             }
-            let q = "Explain these result rows and suggest a follow-up ClickHouse SQL check:\n${payload}"
+            let q = "Explain these result rows and suggest a follow-up ${s.current_conn_dialect()} SQL check:\n${payload}"
             queue_ask_ai_with_question(mut s, q)
             .Redraw
         },
@@ -2774,7 +2791,7 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
             if err is .Some(emsg) {
                 set_toast(mut s, "Cancel: ${emsg}", true)
             } else {
-                set_toast(mut s, "Cancel sent to ClickHouse", false)
+                set_toast(mut s, "Cancel sent", false)
             }
             .Redraw
         },
@@ -3311,15 +3328,25 @@ priv fn handle_array_drill_key(mut s: AppState, code: u32, mods: u8) -> tui.Acti
         s.pending_reqs.push(.CopyText { text: s.array_items[s.array_selected].clone(), label: "array item [${s.array_selected}]" })
         return .Redraw
     }
-    if !has_ctrl && code == 74u32 { // J inserts ARRAY JOIN template into editor
+    if !has_ctrl && code == 74u32 { // J inserts array-expand template into editor
         let base_sql = s.editor.text().trim()
-        let next_sql = "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+        let is_sqlite = s.current_conn_dialect() == "SQLite"
+        let next_sql = if is_sqlite {
+            let sub = base_sql.clone()
+            while sub.ends_with(";") {
+                sub = sub[0..(sub.len() - 1)].trim()
+            }
+            "SELECT je.value AS elem, COUNT(*) AS cnt\nFROM (\n${sub}\n) AS _src, json_each(_src.${s.array_col_name}) AS je\nGROUP BY je.value\nORDER BY cnt DESC\nLIMIT 50"
+        } else {
+            "SELECT arrayJoin(${s.array_col_name}) AS elem, count() AS cnt\nFROM (\n${base_sql}\n)\nGROUP BY elem\nORDER BY cnt DESC\nLIMIT 50"
+        }
+        let toast_lbl = if is_sqlite { "json_each" } else { "ARRAY JOIN" }
         s.editor.set_text(move next_sql)
         sync_active_tab(mut s)
         s.show_array_drill = false
         s.focus = .Editor
         s.editor_insert = false
-        set_toast(mut s, "Generated ARRAY JOIN query for ${s.array_col_name}", false)
+        set_toast(mut s, "Generated ${toast_lbl} query for ${s.array_col_name}", false)
         return .Redraw
     }
     .None

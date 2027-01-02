@@ -14,6 +14,7 @@ pub struct Connection {
     pub password: str,
     pub database: str,
     pub has_tunnel: bool,
+    pub path: str = "",
 }
 
 /// One remote cross-connection target parsed from `connections.ini` (server-side reachable address).
@@ -78,6 +79,8 @@ priv struct IniSection {
     user: str,
     password: str,
     database: str,
+    path: str,
+    file: str,
 }
 
 priv fn empty_section(move id: str) -> IniSection {
@@ -95,6 +98,8 @@ priv fn empty_section(move id: str) -> IniSection {
         user: "",
         password: "",
         database: "",
+        path: "",
+        file: "",
     }
 }
 
@@ -157,6 +162,32 @@ priv fn finalize_section(sec: IniSection) -> Option<Connection> {
     let is_https = raw_kind == "clickhouse-https"
     let is_ch = raw_kind == "clickhouse-http" || is_https
     let is_mysql = raw_kind == "mysql"
+    let is_sqlite = raw_kind == "sqlite" || raw_kind == "sqlite3"
+    if is_sqlite {
+        let raw_path = if !sec.path.trim().is_empty() {
+            sec.path.trim()
+        } else if !sec.file.trim().is_empty() {
+            sec.file.trim()
+        } else {
+            sec.database.trim()
+        }
+        if raw_path.is_empty() {
+            return .None
+        }
+        return .Some(Connection {
+            id: sec.id.clone(),
+            name: sec.id.clone(),
+            kind: "sqlite",
+            host: "",
+            port: 0u16,
+            use_tls: false,
+            user: "",
+            password: "",
+            database: "main",
+            has_tunnel: false,
+            path: raw_path,
+        })
+    }
     if !is_ch && !is_mysql {
         return .None
     }
@@ -290,6 +321,7 @@ priv fn push_remote_candidate(
 pub fn parse_db_config(content: str) -> DbConfig {
     let ch_conns: Vec<Connection> = []
     let mysql_conns: Vec<Connection> = []
+    let sqlite_conns: Vec<Connection> = []
     let primary_remotes: Vec<RemoteTarget> = []
     let fallback_remotes: Vec<RemoteTarget> = []
     let cur = empty_section("")
@@ -302,6 +334,8 @@ pub fn parse_db_config(content: str) -> DbConfig {
             if finalize_section(cur) is .Some(conn) {
                 if conn.kind == "mysql" {
                     mysql_conns.push(move conn)
+                } else if conn.kind == "sqlite" {
+                    sqlite_conns.push(move conn)
                 } else {
                     ch_conns.push(move conn)
                 }
@@ -338,11 +372,17 @@ pub fn parse_db_config(content: str) -> DbConfig {
             cur.password = val
         } else if key == "database" {
             cur.database = val
+        } else if key == "path" {
+            cur.path = val
+        } else if key == "file" {
+            cur.file = val
         }
     }
     if finalize_section(cur) is .Some(conn) {
         if conn.kind == "mysql" {
             mysql_conns.push(move conn)
+        } else if conn.kind == "sqlite" {
+            sqlite_conns.push(move conn)
         } else {
             ch_conns.push(move conn)
         }
@@ -354,6 +394,9 @@ pub fn parse_db_config(content: str) -> DbConfig {
         connections.push(c.clone())
     }
     for c in mysql_conns {
+        connections.push(c.clone())
+    }
+    for c in sqlite_conns {
         connections.push(c.clone())
     }
 
@@ -513,6 +556,9 @@ pub fn load_db_config(path: str) -> DbConfig needs { std.sys.Env, std.sys.Fs } f
     for c in cfg.connections {
         let nc = c.clone()
         nc.password = resolve_secret_value(c.password)
+        if nc.kind == "sqlite" {
+            nc.path = expand_tilde(c.path)
+        }
         conns.push(move nc)
     }
     let rems: Vec<RemoteTarget> = []
@@ -552,6 +598,11 @@ database = default
 # remote_port = 3306
 # user = readonly
 # password = env:MYSQL_READONLY_PASSWORD
+
+# Example local SQLite database:
+# [local-sqlite]
+# type = sqlite
+# path = ~/data/app.sqlite
 """
 
 pub const STARTER_CONFIG_INI: str = """

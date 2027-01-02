@@ -238,6 +238,7 @@ pub fn classify_col_type(col_type: str) -> ColKind {
         || u.starts_with("MEDIUMINT")
         || u.starts_with("FLOAT")
         || u.starts_with("DOUBLE")
+        || u.starts_with("REAL")
         || u.starts_with("DECIMAL")
         || u.starts_with("NUMERIC") {
         .Numeric

@@ -1115,3 +1115,38 @@ test "Mouse press: a click focuses the pane it is in, the / row starts a filter,
     assert state.focus == .Results
     assert state.res_card == .Row
 }
+
+test "sqlite connection reports SQLite dialect and starter SQL" {
+    let cs: Vec<Connection> = []
+    cs.push(Connection {
+        id: "local-db",
+        name: "local-db",
+        kind: "sqlite",
+        host: "",
+        port: 0u16,
+        use_tls: false,
+        user: "",
+        password: "",
+        database: "main",
+        has_tunnel: false,
+        path: "/tmp/example.sqlite",
+    })
+    let s = AppState.new_with_storage(
+        move cs,
+        [],
+        AppConfig.default(),
+        AiPrefs { model: "", effort: "" },
+        ".",
+        "",
+        [],
+        [],
+        [],
+        "",
+        0u32,
+    )
+    assert s.current_conn_dialect() == "SQLite"
+    assert s.editor.text() == DEFAULT_SQLITE_SQL
+    assert default_sql_for_kind("sqlite") == DEFAULT_SQLITE_SQL
+    assert default_sql_for_kind("mysql") == DEFAULT_MYSQL_SQL
+    assert default_sql_for_kind("clickhouse") == DEFAULT_SQL
+}
