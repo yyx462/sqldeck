@@ -213,3 +213,39 @@ test "load_db_config reads via MemFs" {
         }
     }
 }
+
+test "parse_db_config parses sqlite and sqlite3 connections and skips missing path" {
+    let sample = """
+[notes]
+type = sqlite
+path = ~/data/notes.sqlite
+
+[alt-file]
+type = sqlite3
+file = /tmp/alt.db
+
+[alt-db]
+type = sqlite
+database = /tmp/legacy.db
+
+[missing-path]
+type = sqlite
+"""
+    let cfg = parse_db_config(sample)
+    assert cfg.connections.len() == 3
+    assert cfg.remotes.is_empty()
+
+    assert cfg.connections[0].name == "notes"
+    assert cfg.connections[0].kind == "sqlite"
+    assert cfg.connections[0].path == "~/data/notes.sqlite"
+    assert cfg.connections[0].database == "main"
+    assert !cfg.connections[0].has_tunnel
+
+    assert cfg.connections[1].name == "alt-file"
+    assert cfg.connections[1].kind == "sqlite"
+    assert cfg.connections[1].path == "/tmp/alt.db"
+
+    assert cfg.connections[2].name == "alt-db"
+    assert cfg.connections[2].kind == "sqlite"
+    assert cfg.connections[2].path == "/tmp/legacy.db"
+}

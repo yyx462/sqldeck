@@ -1,0 +1,125 @@
+namespace sqldeck
+
+test "sqlite_uri_encode encodes URI-reserved characters" {
+    assert sqlite_uri_encode("/tmp/a%b?c#d.sqlite") == "/tmp/a%25b%3Fc%23d.sqlite"
+    assert sqlite_uri_encode("/plain/path/data.db") == "/plain/path/data.db"
+}
+
+test "escape_sqlite_ident quotes and doubles embedded double quotes" {
+    assert escape_sqlite_ident("posting") == "\"posting\""
+    assert escape_sqlite_ident("my\"table") == "\"my\"\"table\""
+}
+
+test "parse_sqlite_quote_output handles empty output" {
+    let res = parse_sqlite_quote_output("   \n\t ", 5, 100)
+    assert res.columns.is_empty()
+    assert res.rows.is_empty()
+    assert res.summary == "OK (0 rows)"
+}
+
+test "parse_sqlite_quote_output handles mixed types, NULL, newlines, quotes, utf8, blobs, and duplicates" {
+    let raw = "'id','score','note','vec','id'\n1,2.5,'line1\nline2, \"ok\" ''q'' 中文',X'deadbeef',NULL\n2,NULL,'',X'00ff',9\n"
+    let res = parse_sqlite_quote_output(raw, 12, 100)
+    assert res.columns.len() == 5
+    assert res.columns[0] == ColumnMeta { name: "id", col_type: "INTEGER" }
+    assert res.columns[1] == ColumnMeta { name: "score", col_type: "REAL" }
+    assert res.columns[2] == ColumnMeta { name: "note", col_type: "TEXT" }
+    assert res.columns[3] == ColumnMeta { name: "vec", col_type: "BLOB" }
+    assert res.columns[4] == ColumnMeta { name: "id", col_type: "INTEGER" }
+
+    assert res.rows.len() == 2
+    assert res.rows[0][0] == "1"
+    assert res.rows[0][1] == "2.5"
+    assert res.rows[0][2] == "line1\nline2, \"ok\" 'q' 中文"
+    assert res.rows[0][3] == "X'deadbeef'"
+    assert res.rows[0][4] == "NULL"
+
+    assert res.rows[1][0] == "2"
+    assert res.rows[1][1] == "NULL"
+    assert res.rows[1][2] == ""
+    assert res.rows[1][3] == "X'00ff'"
+    assert res.rows[1][4] == "9"
+    assert res.summary == "2 rows (12 ms)"
+}
+
+test "parse_sqlite_quote_output enforces max_rows cap" {
+    let raw = "'id'\n1\n2\n3\n4\n"
+    let res = parse_sqlite_quote_output(raw, 3, 2)
+    assert res.rows.len() == 2
+    assert res.rows[0][0] == "1"
+    assert res.rows[1][0] == "2"
+    assert res.summary == "2+ rows capped (3 ms)"
+}
+
+test "sqlite engine works end-to-end on a real temp SQLite database" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sqldeck-sqlite-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("test.sqlite")?
+        let setup_cmd = std.sys.command("sqlite3")
+        setup_cmd.args.push(db_path.clone())
+        setup_cmd.args.push("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, raw BLOB); INSERT INTO items VALUES (1, 'alpha 中文', 9.5, X'DEADBEEF'), (2, 'beta''two', 4.0, NULL); CREATE VIEW v_items AS SELECT id, name FROM items;")
+        let _ = std.sys.Process.run(setup_cmd)?
+
+        let conn = Connection {
+            id: "local-test",
+            name: "local-test",
+            kind: "sqlite",
+            host: "",
+            port: 0u16,
+            use_tls: false,
+            user: "",
+            password: "",
+            database: "main",
+            has_tunnel: false,
+            path: db_path.clone(),
+        }
+
+        let dbs = list_sqlite_databases(conn)?
+        assert dbs.len() >= 1
+        assert dbs[0] == "main"
+
+        let (active_db, _dbs2, tables, cols) = load_sqlite_schema(conn, "")?
+        assert active_db == "main"
+        assert tables.len() == 2
+        assert tables[0].name == "items"
+        assert tables[0].engine == "table"
+        assert tables[1].name == "v_items"
+        assert tables[1].engine == "view"
+        assert cols.len() == 6
+
+        // Leading SQL comment must not be mistaken for a CLI option.
+        let ro_res = execute_sqlite(conn, "main", "-- lead comment\nSELECT id, name, score, raw FROM items ORDER BY id;", true, 100)?
+        assert ro_res.rows.len() == 2
+        assert ro_res.rows[0][1] == "alpha 中文"
+        assert ro_res.rows[0][3] == "X'deadbeef'"
+        assert ro_res.rows[1][1] == "beta'two"
+
+        // Read-only mode must block writes.
+        let write_blocked = try {
+            let _ = execute_sqlite(conn, "main", "DELETE FROM items WHERE id = 1;", true, 10)?
+            false
+        } catch {
+            DbError { .. } => true,
+        }
+        assert write_blocked
+
+        // Read-write mode allows writes.
+        let _ = execute_sqlite(conn, "main", "INSERT INTO items VALUES (3, 'gamma', 1.25, NULL);", false, 10)?
+        let after = execute_sqlite(conn, "main", "SELECT COUNT(*) AS n FROM items;", true, 10)?
+        assert after.rows[0][0] == "3"
+
+        let plan = explain_sqlite(conn, "main", "SELECT * FROM items WHERE id = 1;")?
+        assert plan.contains("SEARCH items") || plan.contains("items")
+
+        let card = fetch_sqlite_table_card(conn, "main", "items")?
+        assert card.name == "items"
+        assert card.engine == "table"
+        assert card.total_rows == 3
+        assert card.columns.len() == 4
+        assert card.columns[0].comment.contains("PK")
+        assert card.columns[1].comment.contains("NOT NULL")
+        assert card.ddl.contains("CREATE TABLE items")
+        assert card.sample.is_some()
+    }
+}
