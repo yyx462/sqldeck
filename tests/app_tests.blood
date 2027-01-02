@@ -1353,3 +1353,172 @@ test "sqlite connection reports SQLite dialect and starter SQL" {
     assert default_sql_for_kind("mysql") == DEFAULT_MYSQL_SQL
     assert default_sql_for_kind("clickhouse") == DEFAULT_SQL
 }
+
+test "mouse drag on pane boundaries resizes schema, AI, and editor cleanly" {
+    let state = mk_state()
+    state.focus = .Editor
+    state.show_schema = true
+    state.show_ai = true
+    state.schema_width = 33u16
+    state.ai_width = 44u16
+    state.editor_height = 11u16
+
+    // Populate schema & results so rulers exist alongside pane borders (verify no hit-zone collision).
+    let tbls: Vec<TableInfo> = []
+    let ti: u64 = 0
+    while ti < 40 {
+        tbls.push(TableInfo { database: "default", name: "tbl_${ti}", engine: "MergeTree", total_rows: ti * 10 })
+        ti += 1
+    }
+    state.tables = tbls
+    state.schema_loading = false
+    let res_rows: Vec<Vec<str>> = []
+    let ri: u64 = 0
+    while ri < 30 {
+        res_rows.push(["${ri}", "row_${ri}", "1.5"])
+        ri += 1
+    }
+    state.result = .Some(QueryResult {
+        columns: [
+            ColumnMeta { name: "id", col_type: "UInt64" },
+            ColumnMeta { name: "name", col_type: "String" },
+            ColumnMeta { name: "val", col_type: "Float64" },
+        ],
+        rows: res_rows,
+        elapsed_ms: 5,
+        rows_read: 30,
+        summary: "30 rows (5 ms)",
+    })
+
+    let app = tui.TestApp.new<AppMsg>(136u16, 36u16)
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+
+    // 1. Schema | Center border: both cells (seam-1=32, seam=33); no jitter on press; focus preserved.
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 32, 10), b"")
+    assert state.drag == DRAG_SPLIT_SCHEMA
+    assert state.schema_width == 33u16
+    assert state.focus == .Editor
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Resizing Schema: 33 cols")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 24, 10), b"")
+    assert state.schema_width == 25u16
+    // Clamp at MIN_SCHEMA_WIDTH (14)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 2, 10), b"")
+    assert state.schema_width == 14u16
+    // Clamp to protect MIN_CENTER_WIDTH (136 - 44 - 24 = 68 -> capped at MAX_SCHEMA_WIDTH = 60)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 120, 10), b"")
+    assert state.schema_width == 60u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 120, 10), b"")
+    assert state.drag == DRAG_NONE
+
+    // Second cell of the 2-cell border (col == seam)
+    state.schema_width = 33u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 33, 10), b"")
+    assert state.drag == DRAG_SPLIT_SCHEMA
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 29, 10), b"")
+    assert state.schema_width == 30u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 29, 10), b"")
+    assert state.drag == DRAG_NONE
+
+    // 2. Center | AI border: both cells (seam-1=91, seam=92); long status string must not underflow draw_ai.
+    state.ai_status = "Connected to local agent endpoint with very long wrapping status message for narrow sidebar check"
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 91, 10), b"")
+    assert state.drag == DRAG_SPLIT_AI
+    assert state.ai_width == 44u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 125, 10), b"")
+    assert state.ai_width == 18u16 // MIN_AI_WIDTH
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Resizing AI: 18 cols")
+    // Left bound protects MIN_CENTER_WIDTH (136 - 30 - 24 = 82 -> capped at MAX_AI_WIDTH = 80)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 5, 10), b"")
+    assert state.ai_width == 80u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 5, 10), b"")
+    assert state.drag == DRAG_NONE
+
+    // Second cell (col == seam)
+    state.ai_width = 40u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 96, 10), b"")
+    assert state.drag == DRAG_SPLIT_AI
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 105, 10), b"")
+    assert state.ai_width == 31u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 105, 10), b"")
+    assert state.drag == DRAG_NONE
+
+    // 3. Editor / Results border: both rows (row == editor_height=11, row == 12).
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 11), b"")
+    assert state.drag == DRAG_SPLIT_EDITOR
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 50, 15), b"")
+    assert state.editor_height == 15u16
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    assert app.contains("Resizing Editor: 15 rows")
+    // Clamp at MIN_EDITOR_HEIGHT (5)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 50, 1), b"")
+    assert state.editor_height == 5u16
+    // Clamp at max (36 - 2 - 7 = 27)
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 50, 34), b"")
+    assert state.editor_height == 27u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 50, 34), b"")
+    assert state.drag == DRAG_NONE
+
+    // Second row (row == editor_height + 1)
+    state.editor_height = 11u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 50, 12), b"")
+    assert state.drag == DRAG_SPLIT_EDITOR
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 50, 9), b"")
+    assert state.editor_height == 9u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 50, 9), b"")
+    assert state.drag == DRAG_NONE
+
+    // 4. Isolation guards: hidden sidebars, zoom, and modals never grab splits; rulers stay clickable.
+    state.schema_width = 33u16
+    state.ai_width = 44u16
+    state.editor_height = 11u16
+    let _ = app.draw { mut v => draw_app(mut state, mut v) }
+    let rg = ruler_geoms(state)
+    assert rg.schema.len > 0u16
+    assert rg.res_v.len > 0u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, rg.schema.x.to_u32(), rg.schema.y.to_u32()), b"")
+    assert state.drag == DRAG_SCHEMA
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, rg.schema.x.to_u32(), rg.schema.y.to_u32()), b"")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, rg.res_v.x.to_u32(), rg.res_v.y.to_u32()), b"")
+    assert state.drag == DRAG_RES_ROWS
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, rg.res_v.x.to_u32(), rg.res_v.y.to_u32()), b"")
+
+    state.show_schema = false
+    assert !hit_split_schema(state, 32, 10)
+    state.show_ai = false
+    assert !hit_split_ai(state, 91, 10)
+    state.show_schema = true
+    state.show_ai = true
+    state.zoom_pane = .Some(.Editor)
+    assert !hit_split_schema(state, 32, 10)
+    assert !hit_split_ai(state, 91, 10)
+    assert !hit_split_editor(state, 50, 11)
+    state.zoom_pane = .None
+
+    state.show_help = true
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 32, 10), b"")
+    assert state.drag == DRAG_NONE
+    state.show_help = false
+
+    // 5. Narrow terminal (96x28) with both sidebars open: shrink both to keep Center usable (64 cols).
+    let narrow = tui.TestApp.new<AppMsg>(96u16, 28u16)
+    state.schema_width = 25u16
+    state.ai_width = 30u16
+    state.editor_height = 9u16
+    let _ = narrow.draw { mut v => draw_app(mut state, mut v) }
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 24, 8), b"")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 10, 8), b"")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 10, 8), b"")
+    assert state.schema_width == 14u16
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_PRESS, 66, 8), b"")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_DRAG, 85, 8), b"")
+    let _ = handle_event(mut state, mouse(terminal.MOUSE_RELEASE, 85, 8), b"")
+    assert state.ai_width == 18u16
+    assert 96u16 - state.schema_width - state.ai_width == 64u16
+    let _ = narrow.draw { mut v => draw_app(mut state, mut v) }
+    assert narrow.contains("SCHEMA")
+    assert narrow.contains("EDITOR")
+    assert narrow.contains("RESULTS")
+}

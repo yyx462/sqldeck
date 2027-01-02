@@ -1263,6 +1263,116 @@ pub const DRAG_ED: u8 = 3
 pub const DRAG_CARD: u8 = 4
 pub const DRAG_SCHEMA: u8 = 5
 pub const DRAG_AI: u8 = 6
+pub const DRAG_SPLIT_SCHEMA: u8 = 7
+pub const DRAG_SPLIT_AI: u8 = 8
+pub const DRAG_SPLIT_EDITOR: u8 = 9
+
+pub const MIN_SCHEMA_WIDTH: i32 = 14
+pub const MAX_SCHEMA_WIDTH: i32 = 60
+pub const MIN_AI_WIDTH: i32 = 18
+pub const MAX_AI_WIDTH: i32 = 80
+pub const MIN_CENTER_WIDTH: i32 = 24
+pub const MIN_EDITOR_HEIGHT: i32 = 5
+pub const MAX_EDITOR_HEIGHT: i32 = 30
+pub const MIN_RESULTS_HEIGHT: i32 = 7
+
+pub fn clamp_schema_width(s: AppState, want: i32) -> u16 {
+    let hi = if s.term_w > 0 {
+        let right = if s.show_ai { s.ai_width.to_i32() } else { 0 }
+        let avail = s.term_w.to_i32() - right - MIN_CENTER_WIDTH
+        if avail < MIN_SCHEMA_WIDTH {
+            MIN_SCHEMA_WIDTH
+        } else if avail > MAX_SCHEMA_WIDTH {
+            MAX_SCHEMA_WIDTH
+        } else {
+            avail
+        }
+    } else {
+        MAX_SCHEMA_WIDTH
+    }
+    if want < MIN_SCHEMA_WIDTH {
+        MIN_SCHEMA_WIDTH.to_u16()
+    } else if want > hi {
+        hi.to_u16()
+    } else {
+        want.to_u16()
+    }
+}
+
+pub fn clamp_ai_width(s: AppState, want: i32) -> u16 {
+    let hi = if s.term_w > 0 {
+        let left = if s.show_schema { s.schema_width.to_i32() } else { 0 }
+        let avail = s.term_w.to_i32() - left - MIN_CENTER_WIDTH
+        if avail < MIN_AI_WIDTH {
+            MIN_AI_WIDTH
+        } else if avail > MAX_AI_WIDTH {
+            MAX_AI_WIDTH
+        } else {
+            avail
+        }
+    } else {
+        MAX_AI_WIDTH
+    }
+    if want < MIN_AI_WIDTH {
+        MIN_AI_WIDTH.to_u16()
+    } else if want > hi {
+        hi.to_u16()
+    } else {
+        want.to_u16()
+    }
+}
+
+pub fn clamp_editor_height(s: AppState, want: i32) -> u16 {
+    let hi = if s.term_h > 2 {
+        let avail = s.term_h.to_i32() - 2 - MIN_RESULTS_HEIGHT
+        if avail < MIN_EDITOR_HEIGHT {
+            MIN_EDITOR_HEIGHT
+        } else if avail > MAX_EDITOR_HEIGHT {
+            MAX_EDITOR_HEIGHT
+        } else {
+            avail
+        }
+    } else {
+        MAX_EDITOR_HEIGHT
+    }
+    if want < MIN_EDITOR_HEIGHT {
+        MIN_EDITOR_HEIGHT.to_u16()
+    } else if want > hi {
+        hi.to_u16()
+    } else {
+        want.to_u16()
+    }
+}
+
+/// 2-cell hit zone on the `Schema | Center` vertical border.
+pub fn hit_split_schema(s: AppState, col: u32, row: u32) -> bool {
+    if !s.show_schema || s.zoom_pane.is_some() || s.term_w == 0 || row < 1 || row + 1 >= s.term_h.to_u32() {
+        return false
+    }
+    let seam = s.schema_width.to_u32()
+    seam > 0 && (col + 1 == seam || col == seam)
+}
+
+/// 2-cell hit zone on the `Center | AI` vertical border.
+pub fn hit_split_ai(s: AppState, col: u32, row: u32) -> bool {
+    if !s.show_ai || s.zoom_pane.is_some() || s.term_w <= s.ai_width || row < 1 || row + 1 >= s.term_h.to_u32() {
+        return false
+    }
+    let seam = (s.term_w - s.ai_width).to_u32()
+    seam > 0 && (col + 1 == seam || col == seam)
+}
+
+/// 2-cell hit zone on the `Editor / Results` horizontal border.
+pub fn hit_split_editor(s: AppState, col: u32, row: u32) -> bool {
+    if s.zoom_pane.is_some() || s.term_w == 0 || s.term_h <= 2 {
+        return false
+    }
+    let left = if s.show_schema { s.schema_width.to_u32() } else { 0 }
+    let right = if s.show_ai { s.ai_width.to_u32() } else { 0 }
+    let center_end = if s.term_w.to_u32() > right { s.term_w.to_u32() - right } else { 0 }
+    let seam = s.editor_height.to_u32()
+    col >= left && col < center_end && seam >= 1 && (row == seam || row == seam + 1)
+}
 
 /// Is any modal open? Modals keep their focus: a press that fires no message inside one
 /// is left alone (except the card's own ruler, which is draggable).
@@ -1408,6 +1518,18 @@ priv fn mouse_press(mut s: AppState, col: u32, row: u32) -> tui.Action {
     if any_modal_open(s) || s.res_card != .Off {
         return .None
     }
+    if hit_split_schema(s, col, row) {
+        s.drag = DRAG_SPLIT_SCHEMA
+        return .Redraw
+    }
+    if hit_split_ai(s, col, row) {
+        s.drag = DRAG_SPLIT_AI
+        return .Redraw
+    }
+    if hit_split_editor(s, col, row) {
+        s.drag = DRAG_SPLIT_EDITOR
+        return .Redraw
+    }
     if hit_ruler(g.res_v, col, row, true) {
         s.drag = DRAG_RES_ROWS
         return drag_to(mut s, col, row)
@@ -1444,8 +1566,20 @@ priv fn mouse_press(mut s: AppState, col: u32, row: u32) -> tui.Action {
     update(mut s, .GotoPane { pane })
 }
 
-/// Move the grabbed ruler's thumb to the pointer and scroll what it measures.
+/// Move the grabbed pane boundary or ruler thumb to the pointer.
 priv fn drag_to(mut s: AppState, col: u32, row: u32) -> tui.Action {
+    if s.drag == DRAG_SPLIT_SCHEMA {
+        s.schema_width = clamp_schema_width(s, col.to_i32() + 1)
+        return .Redraw
+    }
+    if s.drag == DRAG_SPLIT_AI {
+        s.ai_width = clamp_ai_width(s, s.term_w.to_i32() - col.to_i32())
+        return .Redraw
+    }
+    if s.drag == DRAG_SPLIT_EDITOR {
+        s.editor_height = clamp_editor_height(s, row.to_i32())
+        return .Redraw
+    }
     let g = ruler_geoms(s)
     if s.drag == DRAG_RES_ROWS && g.res_v.len > 0 {
         let off = thumb_offset(g.res_v, row.to_i64() - g.res_v.y.to_i64())
@@ -2292,24 +2426,14 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> tui.Action {
         },
         .ResizePane { dx, dy } => {
             if dx != 0i16 {
-                if s.focus == .Schema {
-                    let nw = s.schema_width.to_i32() + dx.to_i32()
-                    let clamped = if nw < 20 { 20 } else if nw > 56 { 56 } else { nw }
-                    s.schema_width = clamped.to_u16()
-                } else if s.focus == .AiInput || s.focus == .AiOutput {
-                    let nw = s.ai_width.to_i32() - dx.to_i32()
-                    let clamped = if nw < 28 { 28 } else if nw > 72 { 72 } else { nw }
-                    s.ai_width = clamped.to_u16()
+                if s.focus == .AiInput || s.focus == .AiOutput {
+                    s.ai_width = clamp_ai_width(s, s.ai_width.to_i32() - dx.to_i32())
                 } else {
-                    let nw = s.schema_width.to_i32() + dx.to_i32()
-                    let clamped = if nw < 20 { 20 } else if nw > 56 { 56 } else { nw }
-                    s.schema_width = clamped.to_u16()
+                    s.schema_width = clamp_schema_width(s, s.schema_width.to_i32() + dx.to_i32())
                 }
             }
             if dy != 0i16 {
-                let nh = s.editor_height.to_i32() + dy.to_i32()
-                let clamped = if nh < 5 { 5 } else if nh > 24 { 24 } else { nh }
-                s.editor_height = clamped.to_u16()
+                s.editor_height = clamp_editor_height(s, s.editor_height.to_i32() + dy.to_i32())
             }
             .Redraw
         },
